@@ -1,0 +1,352 @@
+# 国考指标配置（口径版本：国考2025）
+# 口径依据：《国家三级公立医院绩效监测操作手册（2025版）》国卫办医政函〔2025〕268号
+# definition 字段为手册口径原文摘录；source.sql 针对演示库表结构，落地时按院内数据中心实际表改写。
+
+version: "国考2025"
+effective_from: "2025-01"
+
+metrics:
+  # ============ 基础指标（原子） ============
+
+  - code: MB_OUTP_VISITS_REG
+    name: 门诊患者人次数（挂号口径）
+    kind: base
+    unit: 人次
+    decimals: 0
+    dims: []
+    additive: false
+    data_source: 医院填报
+    definition: >
+      门诊患者人次数仅以门诊挂号数统计，不包括急诊患者、健康体检者。
+      （手册指标1分子口径，注意与指标38分母的"门急诊总诊疗人次数"口径不同）
+    source:
+      sql: |
+        SELECT SUM(visits_registered) AS value
+        FROM outpatient_stat_monthly
+        WHERE month = :period
+
+  - code: MB_OUTP_VISITS_ALL
+    name: 门诊人次数（门急诊含体检口径）
+    kind: base
+    unit: 人次
+    decimals: 0
+    dims: []
+    additive: false
+    data_source: 医院填报
+    definition: >
+      门诊人次数为门急诊总诊疗人次数，包括门诊、急诊、健康体检人次数等。
+      （手册指标38分母口径）
+    source:
+      sql: |
+        SELECT SUM(visits_all) AS value
+        FROM outpatient_stat_monthly
+        WHERE month = :period
+
+  - code: MB_DISCHARGES
+    name: 出院患者人次数
+    kind: base
+    unit: 人次
+    decimals: 0
+    dims: [dept]
+    additive: true
+    data_source: 病案首页
+    definition: >
+      出院患者人次数是指出院人数，即监测年度内所有住院后出院的人数，
+      包括医嘱离院、医嘱转其他医疗机构、非医嘱离院、死亡及其他人数，不含家庭病床撤床人数。
+    source:
+      sql: |
+        SELECT dept, COUNT(*) AS value
+        FROM inpatient_record
+        WHERE month = :period
+        GROUP BY dept
+
+  - code: MB_SURG_DISCHARGES
+    name: 出院患者手术台次数
+    kind: base
+    unit: 人次
+    decimals: 0
+    dims: [dept]
+    additive: true
+    data_source: 病案首页
+    definition: >
+      出院患者手术台次数是指出院患者手术人数，同一次住院施行多次手术者按1人统计，
+      总数为手术和介入治疗人数累加求和。手术编码按《手术操作分类代码国家临床版3.0（2022汇总版）》。
+    source:
+      sql: |
+        SELECT dept, COUNT(*) AS value
+        FROM inpatient_record
+        WHERE month = :period AND is_surgery = 1
+        GROUP BY dept
+
+  - code: MB_MIS_SURG
+    name: 出院患者微创手术台次数
+    kind: base
+    unit: 人次
+    decimals: 0
+    dims: [dept]
+    additive: true
+    data_source: 病案首页
+    definition: >
+      出院患者微创手术人数，同一次住院施行多次微创手术者按1人统计。
+      判定依据《公立医院绩效考核微创手术目录（第2版）》（国临3.0编码，855条，纯编码匹配无附加条件），
+      由清洗层 mis_catalog.py 打 is_minimally_invasive 标记，本指标 SQL 仅聚合标记。
+      注意：目录类别仅含手术/治疗性操作，心血管介入等介入术式不计入分子（官方口径）。
+    source:
+      sql: |
+        SELECT dept, COUNT(*) AS value
+        FROM inpatient_record
+        WHERE month = :period AND is_minimally_invasive = 1
+        GROUP BY dept
+
+  - code: MB_L4_SURG
+    name: 出院患者四级手术台次数
+    kind: base
+    unit: 人次
+    decimals: 0
+    dims: [dept]
+    additive: true
+    data_source: 病案首页
+    definition: >
+      出院患者住院期间实施四级手术和按照四级手术管理的介入诊疗人数之和。
+      判定依据《新版四级手术目录（2025.3发布）》（国临3.0编码），含"条件四级"规则
+      （年龄<6岁、主要诊断编码、同日联合术式等），由清洗层 level4.py 打 is_level4 标记，
+      本指标 SQL 仅聚合标记，不感知规则细节。
+    source:
+      sql: |
+        SELECT dept, COUNT(*) AS value
+        FROM inpatient_record
+        WHERE month = :period AND is_level4 = 1
+        GROUP BY dept
+
+  - code: MB_ELECTIVE_SURG
+    name: 出院患者择期手术台次数
+    kind: base
+    unit: 人次
+    decimals: 0
+    dims: [dept]
+    additive: true
+    data_source: 病案首页
+    definition: >
+      同期出院患者择期手术人数，同一次住院施行多次手术者按1人统计，
+      总数为实施择期手术和介入治疗人数累加求和。
+    source:
+      sql: |
+        SELECT dept, COUNT(*) AS value
+        FROM inpatient_record
+        WHERE month = :period AND is_elective = 1
+        GROUP BY dept
+
+  - code: MB_DAY_SURG
+    name: 日间手术台次数
+    kind: base
+    unit: 人次
+    decimals: 0
+    dims: [dept]
+    additive: true
+    data_source: 医院填报
+    definition: >
+      在日间手术室或住院部手术室内、麻醉状态下完成的择期日间手术人数
+      （24小时内入出院，特殊病例不超过48小时）。目录参照《日间手术推荐目录（2022版）》708项。
+    source:
+      sql: |
+        SELECT dept, COUNT(*) AS value
+        FROM inpatient_record
+        WHERE month = :period AND is_day_surgery = 1
+        GROUP BY dept
+
+  - code: MB_SURG_COMPL
+    name: 手术患者并发症发生例数
+    kind: base
+    unit: 人次
+    decimals: 0
+    dims: [dept]
+    additive: true
+    data_source: 病案首页
+    definition: >
+      择期手术和择期介入治疗患者并发症发生人数：出院诊断符合"手术并发症诊断相关名称"
+      且该诊断入院病情为"无"（代码4）的病例；同一患者同次住院多个并发症按1人统计。
+    source:
+      sql: |
+        SELECT dept, COUNT(*) AS value
+        FROM inpatient_record
+        WHERE month = :period AND is_elective = 1 AND has_surgical_complication = 1
+        GROUP BY dept
+
+  - code: MB_OUTP_INCOME
+    name: 门诊收入
+    kind: base
+    unit: 元
+    decimals: 2
+    dims: []
+    additive: false
+    data_source: 财务年报表
+    definition: >
+      医院开展门急诊医疗服务活动取得的收入，包括门诊、急诊、健康体检收入等。
+    source:
+      sql: |
+        SELECT SUM(outp_income) AS value
+        FROM finance_income_monthly
+        WHERE month = :period
+
+  - code: MB_INP_INCOME
+    name: 住院收入
+    kind: base
+    unit: 元
+    decimals: 2
+    dims: []
+    additive: false
+    data_source: 财务年报表
+    definition: >
+      出院患者住院费用即住院收入，是指医院开展住院医疗服务活动取得的收入。
+    source:
+      sql: |
+        SELECT SUM(inp_income) AS value
+        FROM finance_income_monthly
+        WHERE month = :period
+
+  # ============ 派生指标 ============
+
+  - code: HP001
+    biz_code: "1"
+    name: 门诊人次数与出院人次数比
+    kind: derived
+    unit: 比值
+    decimals: 2
+    national: false
+    direction: monitor
+    dims: []
+    formula: MB_OUTP_VISITS_REG / MB_DISCHARGES
+    trace: {numerator: MB_OUTP_VISITS_REG, denominator: MB_DISCHARGES}
+    definition: >
+      监测年度门诊患者人次数与同期出院患者人次数之比。分子仅以门诊挂号数统计（不含急诊、体检）。
+
+  - code: HP003
+    biz_code: "3"
+    name: 日间手术占择期手术比例
+    kind: derived
+    unit: "%"
+    decimals: 2
+    national: false
+    direction: monitor
+    dims: [dept]
+    formula: MB_DAY_SURG / MB_ELECTIVE_SURG * 100
+    trace: {numerator: MB_DAY_SURG, denominator: MB_ELECTIVE_SURG}
+    definition: >
+      监测年度出院患者施行日间手术台次数占同期出院患者择期手术总台次数的比例。
+
+  - code: HP004
+    biz_code: "4"
+    name: 出院患者手术占比
+    kind: derived
+    unit: "%"
+    decimals: 2
+    national: true
+    direction: up
+    dims: [dept]
+    formula: MB_SURG_DISCHARGES / MB_DISCHARGES * 100
+    trace: {numerator: MB_SURG_DISCHARGES, denominator: MB_DISCHARGES}
+    definition: >
+      监测年度出院患者施行手术治疗台次数占同期出院患者总人次数的比例。
+
+  - code: HP005
+    biz_code: "5"
+    name: 出院患者微创手术占比
+    kind: derived
+    unit: "%"
+    decimals: 2
+    national: true
+    direction: up
+    dims: [dept]
+    formula: MB_MIS_SURG / MB_SURG_DISCHARGES * 100
+    trace: {numerator: MB_MIS_SURG, denominator: MB_SURG_DISCHARGES}
+    definition: >
+      监测年度出院患者实施微创手术台次数占同期出院患者手术台次数的比例。
+      注意分母是"手术台次数"而非"出院人次数"。
+
+  - code: HP006
+    biz_code: "6"
+    name: 出院患者四级手术比例
+    kind: derived
+    unit: "%"
+    decimals: 2
+    national: true
+    direction: up
+    dims: [dept]
+    formula: MB_L4_SURG / MB_SURG_DISCHARGES * 100
+    trace: {numerator: MB_L4_SURG, denominator: MB_SURG_DISCHARGES}
+    definition: >
+      监测年度出院患者施行四级手术台次数占同期出院患者手术台次数的比例。
+
+  - code: HP008
+    biz_code: "8"
+    name: 手术患者并发症发生率
+    kind: derived
+    unit: "%"
+    decimals: 2
+    national: true
+    direction: down
+    dims: [dept]
+    formula: MB_SURG_COMPL / MB_ELECTIVE_SURG * 100
+    trace: {numerator: MB_SURG_COMPL, denominator: MB_ELECTIVE_SURG}
+    definition: >
+      监测年度择期手术患者发生并发症例数占同期出院的手术患者人数（择期手术人数）的比例。
+
+  - code: HP038_BASE
+    name: 门诊次均费用
+    kind: derived
+    unit: 元
+    decimals: 2
+    national: false
+    direction: monitor
+    dims: []
+    formula: MB_OUTP_INCOME / MB_OUTP_VISITS_ALL
+    trace: {numerator: MB_OUTP_INCOME, denominator: MB_OUTP_VISITS_ALL}
+    definition: >
+      门诊患者次均医药费用 = 门诊收入 / 门诊人次数。
+      分母为门急诊总诊疗人次数（含门诊、急诊、健康体检），与指标1分子口径不同。
+
+  - code: HP040_BASE
+    name: 住院次均费用
+    kind: derived
+    unit: 元
+    decimals: 2
+    national: false
+    direction: monitor
+    dims: []
+    formula: MB_INP_INCOME / MB_DISCHARGES
+    trace: {numerator: MB_INP_INCOME, denominator: MB_DISCHARGES}
+    definition: >
+      出院患者次均医药费用 = 出院患者住院费用 / 出院人次数。
+      注：手册要求实际计算以（住院收入/实际占用床日数）×（出院者占用总床日数/出院人数）方式，
+      并经 CMI 校正；原型采用简式，床日法与 CMI 校正待接入床日与 DRG 数据后实现。
+
+  # ============ 算子指标（时间序列） ============
+
+  - code: HP038
+    biz_code: "38"
+    name: 门诊次均费用增幅
+    kind: operator
+    unit: "%"
+    decimals: 2
+    national: true
+    direction: down
+    dims: []
+    operator: yoy_pct
+    operand: HP038_BASE
+    definition: >
+      监测年度门诊患者次均医药费用与上一年度次均医药费用之差与上一年度次均医药费用的比值。
+      延伸指标（剔除中药饮片/创新药/谈判药/长期处方等收入）待获取医院填报模板后实现。
+
+  - code: HP040
+    biz_code: "40"
+    name: 住院次均费用增幅
+    kind: operator
+    unit: "%"
+    decimals: 2
+    national: true
+    direction: down
+    dims: []
+    operator: yoy_pct
+    operand: HP040_BASE
+    definition: >
+      监测年度出院患者次均医药费用与上一年度出院患者次均医药费用之差与上一年度次均医药费用的比值。

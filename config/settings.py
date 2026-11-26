@@ -3,11 +3,21 @@ from functools import lru_cache
 from typing import Optional
 
 class Settings(BaseSettings):
-    # DeepSeek / OpenAI API Configuration
-    deepseek_api_key: str
+    # DeepSeek / OpenAI / LiteLLM API Configuration
+    llm_api_key: Optional[str] = None
+    llm_base_url: Optional[str] = None
+    deepseek_api_key: Optional[str] = None
     deepseek_base_url: str = "https://api.deepseek.com"
     model_name: str = "deepseek-chat"
     log_level: str = "INFO"
+
+    @property
+    def effective_llm_api_key(self) -> str:
+        return self.llm_api_key or self.deepseek_api_key or ""
+
+    @property
+    def effective_llm_base_url(self) -> str:
+        return self.llm_base_url or self.deepseek_base_url
 
     # MySQL Configuration
     mysql_host: str = "localhost"

@@ -20,8 +20,8 @@ class TextToSQLAgent:
     def __init__(self):
         self.settings = get_settings()
         self.client = AsyncOpenAI(
-            api_key=self.settings.deepseek_api_key,
-            base_url=self.settings.deepseek_base_url,
+            api_key=self.settings.effective_llm_api_key,
+            base_url=self.settings.effective_llm_base_url,
         )
         self.model = self.settings.model_name
         self.base_system_prompt = TEXT_TO_SQL_SYSTEM_PROMPT

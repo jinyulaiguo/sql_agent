@@ -460,3 +460,128 @@ DDL: CREATE TABLE Customer (...)
 | 项目 | 说明 |
 |------|------|
 | **现状** | **已实现**：`ChatMessage.vue` 已支持动态解析 `<thought>`、`<plan>` 等标签并实时提供可折叠的思维展示。 |
+
+---
+
+## 七、权限、上下文与运行排查新增问题（2026-11-25 补充）
+
+### 7.1 🔴 `/api/chat` 缺少 `session_id` 归属校验（越权访问风险）
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `api_server.py` 中 `GET /api/v1/sessions/{session_id}` 校验了 `ChatSession.user_id == current_user.id`，但 `POST /api/chat` 直接通过 `session_store.get_history(session_id)` 读取 Redis，未校验传入的 `session_id` 是否属于当前登录用户 |
+| **风险** | 用户 A 若传入用户 B 的 `session_id`，可读取并覆盖用户 B 的会话上下文 |
+| **方案** | 在 `/api/chat` 加载 `history` 前，校验 `ChatSession` 表中该 `session_id` 的 `user_id`（若存在且不等于 `current_user.id` 则返回 `403`/`404`），或在 Redis Key 中包含 `user_id`（如 `session:{user_id}:{session_id}`） |
+
+### 7.2 🔴 业务表与系统管理表未做数据库账号隔离
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | Agent 工具 `db/executor.py` 与后端鉴权/会话接口共用同一个 `engine`（`rag_user` 连接 `sql_rag_db`），`users`、`chat_sessions`、`chat_messages` 与业务表在同一库下 |
+| **风险** | 用户通过 Prompt 注入诱导 Agent 生成 `SELECT * FROM users` 时，`sqlglot` 只读校验会放行，导致敏感管理表泄露 |
+| **方案** | 为 Agent 查询配置独立的低权限 MySQL 只读账号（仅授予业务表 `SELECT` 权限，显式禁止访问 `users`、`chat_sessions`、`chat_messages`），并在 `sql_validator.py` 中增加敏感表黑名单双重拦截 |
+
+### 7.3 🟡 JWT `secret_key` 硬编码默认值 & 缺少 RBAC
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `config/settings.py` 中 `secret_key` 存在硬编码默认值；`User` 表无角色与数据权限字段，所有登录用户共享全库数据 |
+| **方案** | 生产环境强制从 `.env` 注入高强度 `SECRET_KEY`；按需扩展 `role` 字段与表级/行级权限控制 |
+
+### 7.4 🟡 Redis 上下文过期后未从 MySQL 回捞
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | Redis 会话默认 TTL 为 30 分钟（`session_ttl = 1800`）。过期后 `session_store.get_history()` 返回 `None`，`api_server.py` 未兜底从 MySQL `chat_messages` 重建上下文 |
+| **副作用** | 用户在前端打开超过 30 分钟的历史会话继续追问时，模型会丢失历史记忆 |
+| **方案** | 当 Redis 缓存未命中且 `session_id` 属于当前用户时，从 MySQL `chat_messages` 读取最近 N 轮 `user`/`assistant` 消息重建 `history` 并回填 Redis |
+
+### 7.5 🟡 多轮压缩丢弃全部工具上下文 & 单轮无 Token 预算控制
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `SessionStore._compress` 会丢弃全部 `tool_call` 和 `tool` 返回结果，追问时模型需重新查表/猜上轮 SQL；同时单次 `stream_run` 内只限制最大 100 轮，未按 Token 上限裁剪 |
+| **方案** | 压缩时保留最近一轮执行的 SQL 摘要或关键表名；在 `stream_run` 请求 LLM 前增加 Token 估算与超限保护 |
+
+### 7.6 🟡 前端 Vite 默认仅监听 IPv6 `localhost`
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `frontend/vite.config.js` 未配置 `server.host`，实测仅监听 IPv6 `localhost:5173`，访问 `http://127.0.0.1:5173` 会连接失败 |
+| **方案** | 在 `frontend/vite.config.js` 中配置 `server: { host: '0.0.0.0' }`（或 `'127.0.0.1'`） |
+
+### 7.7 🔴 `async` 路由中混用同步 Redis / MySQL IO（事件循环阻塞风险）
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `api_server.py` 中鉴权（`get_current_user`）、登录注册、会话查询以及 `/api/chat` 的 `session_store`（同步 Redis）和流结束 `SessionLocal()` 落库，均在 `async def` 协程内直接执行同步阻塞 IO |
+| **风险** | 高并发或 Redis/MySQL 网络抖动时，会阻塞整个 FastAPI asyncio 事件循环 |
+| **方案** | 将同步路由改为普通 `def`（由 FastAPI 自动放入线程池），或迁移至 `redis.asyncio` / `sqlalchemy.ext.asyncio` + `aiomysql` |
+
+### 7.8 🔴 同 `session_id` 并发请求存在覆盖写（Race Condition）
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | 同一用户对同一个 `session_id` 快速连发请求时，两个请求读到相同旧 `history`；流结束后 `api_server.py` 执行 `delete()` + 全量重写 `chat_messages` 及覆盖 Redis |
+| **风险** | 后完成的请求会覆盖并丢失先完成那一轮的对话历史 |
+| **方案** | 对同一 `session_id` 加 Redis 分布式锁（或请求排队），或改为按消息增量追加 + 乐观锁版本号控制 |
+
+### 7.9 🟡 单轮多工具串行执行 & 缺少超时/限流保护
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `agent/base_agent.py` 中一轮返回多个 `tool_calls` 时使用 `for` 串行 `await`；且 `run_in_executor` 未套用 `asyncio.wait_for` 超时控制与并发信号量限制 |
+| **风险** | 慢 SQL 长期占满线程池线程，高并发下可能打满数据库 `pool_size(5) + max_overflow(10)` 连接上限 |
+| **方案** | 使用 `asyncio.gather` 并发执行同轮独立工具调用，外层套 `asyncio.wait_for(..., timeout=...)`，并通过 `asyncio.Semaphore` 限制最大并发查询数 |
+
+### 7.10 🟡 共享同步组件在多线程池下的线程安全隐患
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `run_in_executor` 多线程并发调用 `schema_extractor`（共享全局 `inspector = inspect(engine)`）和 `retriever`（ChromaDB `PersistentClient` + `SentenceTransformer`），均无并发保护 |
+| **方案** | 为反射缓存/Chroma 查询评估线程安全性并按需加锁或限制推理并发度 |
+
+### 7.11 🔴 Agent Loop 参数解析错误被静默吞掉 & 缺少 Schema 校验
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `agent/base_agent.py` 第 221-224 行在 `json.loads(arguments_str)` 失败时直接兜底为 `{}` 并继续调用工具；且未对工具入参做 Pydantic Schema 校验 |
+| **风险** | 带默认参数的工具（如 `list_tables_tool()`）会被静默触发错误的全表扫描 |
+| **方案** | 解析或校验失败时跳过执行，将明确的参数格式错误作为 `role: "tool"` 回传给 LLM 修正 |
+
+### 7.12 🔴 `max_turns = 100` 过大且缺少死循环熔断
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `stream_run` 最大轮次设为 `100`，且未检测连续相同工具 + 相同参数的重复调用 |
+| **风险** | 模型陷入死循环（如反复提交同一报错 SQL）时会空转 100 轮，消耗大量 Token 与响应时间 |
+| **方案** | 将 `max_turns` 收紧至 `10~15` 轮，并增加连续重复调用检测与强制干预/熔断 |
+
+### 7.13 🟡 异常中断丢弃本轮上下文 & 缺少瞬时错误重试
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | `stream_run` 第 259-262 行捕获异常后直接 `yield error` 并 `return`，未返回 `final_messages`；且对 LLM 瞬时网络抖动/429 无重试机制 |
+| **方案** | 为 LLM 请求增加指数退避重试；异常终止时保留已有用户提问或有效中间状态 |
+
+### 7.14 🟡 缺少客户端断开取消感知 & `lambda` 闭包隐患
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | 客户端停止生成或关闭页面时，`stream_run` 未捕获 `asyncio.CancelledError` 取消后台工具任务；第 234 行 `lambda: func(**arguments)` 在改造成 `asyncio.gather` 并发时存在闭包延迟绑定风险 |
+| **方案** | 显式处理 `asyncio.CancelledError` 清理任务；使用 `functools.partial(func, **arguments)` 替代循环内 `lambda` |
+
+### 7.15 🟡 工具返回超长内容无截断 & 遗留同步接口 `run()` 为空
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | 单次 `stream_run` 内对 `get_schema_tool` 返回的超大 DDL 或多次报错未做长度截断保护；`TextToSQLAgent.run()`（第 267 行）只有 docstring 无实现体，调用会返回 `None` |
+| **方案** | 对单条 `tool` 返回做字符/Token 上限截断；补全 `run()` 实现或清理/标注废弃 |
+
+### 7.16 🟡 测试数据集规模过小，无法支撑大规模 Agent 能力与压测
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | 当前 MySQL 主库业务表仅为 Chinook 演示库（11 张表，总计约 1.56 万行，最大表 `PlaylistTrack` 仅 8,715 行），无法支撑大规模 Agent 能力验证 |
+| **局限性** | 1. 仅 11 张表无法验证大规模 Schema（100~500+ 张表、多近义干扰表）下的 RAG 召回精度与 Rerank 效果；<br>2. 数据量过小导致查询均为毫秒级，无法压测百万级大表下的慢 SQL 超时熔断、连接池打满与并发限流；<br>3. 缺少真实业务中的多口径歧义、脏数据/空值及多租户权限隔离场景 |
+| **方案** | 保留 Chinook 作为快速冒烟集；另外横向扩充 50~100 张模拟业务表（含 `metric_engine` 医疗指标表）用于 RAG Recall@K 评测，并纵向灌入 10 万~100 万级流水测试数据用于慢查询与并发压测 |
