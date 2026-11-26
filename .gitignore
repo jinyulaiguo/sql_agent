@@ -24,3 +24,6 @@ data/chromadb_store/
 
 # ===== 文档文件 =====
 docs/
+
+# ===== 测试报告 =====
+tests/reports/

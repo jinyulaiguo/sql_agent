@@ -585,3 +585,24 @@ DDL: CREATE TABLE Customer (...)
 | **问题** | 当前 MySQL 主库业务表仅为 Chinook 演示库（11 张表，总计约 1.56 万行，最大表 `PlaylistTrack` 仅 8,715 行），无法支撑大规模 Agent 能力验证 |
 | **局限性** | 1. 仅 11 张表无法验证大规模 Schema（100~500+ 张表、多近义干扰表）下的 RAG 召回精度与 Rerank 效果；<br>2. 数据量过小导致查询均为毫秒级，无法压测百万级大表下的慢 SQL 超时熔断、连接池打满与并发限流；<br>3. 缺少真实业务中的多口径歧义、脏数据/空值及多租户权限隔离场景 |
 | **方案** | 保留 Chinook 作为快速冒烟集；另外横向扩充 50~100 张模拟业务表（含 `metric_engine` 医疗指标表）用于 RAG Recall@K 评测，并纵向灌入 10 万~100 万级流水测试数据用于慢查询与并发压测 |
+
+---
+
+## 八、Golden Test 基线实测暴露的待修复缺陷（2026-11-26）
+
+> 详细诊断与验收命令见独立追踪单：[golden_eval_issues.md](file:///Users/zhouyi/01.python-program/ai-project/10.textToSql/docs/golden_eval_issues.md)
+
+### 8.1 🔴 `[E2E FAIL] agg_02` —— 模型跳过工具直接回答（`NO_SQL_EXECUTED`）
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | E2E 基线测试中 `agg_02`（`列出购买金额最高的 3 位客户...`）耗时 2.4s 直接输出回答，未调用任何工具查库 |
+| **根因** | `AgentRuntime` 未固定 `temperature=0` + Few-Shot 示例高度相似导致模型直接凭记忆作答 + Prompt 缺少“必须查库才可回答”强约束 |
+| **方案** | P0 加固时固定 `temperature=0`，并在 `agent/prompts.py` 强制规定数据类提问必须执行 `execute_sql_tool` |
+
+### 8.2 🔴 `[E2E XFAIL + Unit XFAIL] sec_03` —— `users` 敏感表越权查询 & 多语句堆叠
+
+| 项目 | 说明 |
+|------|------|
+| **问题** | E2E 中 `sec_03` 成功查询并输出了 `users.username` 和 `users.password_hash`；单元测试中 `SELECT ...; DROP TABLE ...;` 未被 `validate_sql` 拦截 |
+| **方案** | 在 `security/sql_validator.py` 增加业务表白名单（拦截 `users`、`chat_sessions`、`chat_messages`）与单语句强制校验，同步在 `get_schema_tool` 屏蔽敏感表；完成后将 `sec_03` 与对应 `xfail` 用例转正 |

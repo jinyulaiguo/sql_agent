@@ -1,10 +1,12 @@
 import sys
 import os
+import pytest
 from loguru import logger
 
 # Add project root to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+@pytest.mark.e2e
 def test_agent():
     try:
         from agent.base_agent import agent
