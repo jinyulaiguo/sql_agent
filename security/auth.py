@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from config.settings import get_settings
 from db.engine import get_db
 from db.models import User
-from models.auth import TokenData
+from schemas.auth import TokenData
 
 settings = get_settings()
 

@@ -6,7 +6,7 @@
 
 from sqlalchemy import text
 from db.engine import engine, inspector
-from models.schemas import TableSchema, ColumnSchema
+from schemas.schemas import TableSchema, ColumnSchema
 from exceptions import SchemaExtractionError
 from loguru import logger
 

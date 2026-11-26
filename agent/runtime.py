@@ -1,0 +1,179 @@
+"""通用 Agent ReAct 异步流式执行引擎
+
+负责驱动 LLM 推理、流式响应与 Tool Call 分片聚合、工具调用及运行期状态更新，
+与具体业务 Prompt、工具实现解耦。
+"""
+
+import json
+from typing import AsyncGenerator
+
+from loguru import logger
+from openai import AsyncOpenAI
+
+from agent.state import AgentState
+from agent.tool_registry import ToolRegistry
+
+
+class AgentRuntime:
+    """异步流式 ReAct 执行引擎"""
+
+    def __init__(
+        self,
+        client: AsyncOpenAI,
+        model: str,
+        tool_registry: ToolRegistry,
+        max_turns: int = 100,
+    ) -> None:
+        self.client = client
+        self.model = model
+        self.tool_registry = tool_registry
+        self.max_turns = max_turns
+
+    async def stream_run(
+        self,
+        messages: list[dict],
+        state: AgentState | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """
+        执行异步流式 ReAct 主循环。
+
+        Yields:
+            str: JSON 编码的事件字符串（content / tool / error / final_messages）
+        """
+        run_state = state or AgentState(messages=list(messages))
+        if not run_state.messages:
+            run_state.messages = list(messages)
+
+        tools_schema = self.tool_registry.to_openai_tools()
+
+        for turn in range(self.max_turns):
+            run_state.step_count = turn + 1
+            logger.info(f"--- [Turn {run_state.step_count}] ---")
+            logger.debug(
+                f"LLM Input Messages: {json.dumps(run_state.messages, ensure_ascii=False, indent=2)}"
+            )
+
+            try:
+                response = await self.client.chat.completions.create(
+                    model=self.model,
+                    messages=run_state.messages,
+                    tools=tools_schema,
+                    tool_choice="auto",
+                    stream=True,
+                )
+
+                current_content = ""
+                tool_calls_dict: dict[int, dict] = {}
+                has_started_generating = False
+
+                async for chunk in response:
+                    if not has_started_generating:
+                        logger.info("LLM 开始生成响应...")
+                        has_started_generating = True
+
+                    delta = chunk.choices[0].delta
+
+                    if delta.content is not None:
+                        current_content += delta.content
+                        if delta.content:
+                            yield json.dumps(
+                                {"event": "content", "data": delta.content},
+                                ensure_ascii=False,
+                            )
+
+                    if delta.tool_calls:
+                        self._accumulate_tool_call_chunks(tool_calls_dict, delta.tool_calls)
+
+                assistant_message: dict = {"role": "assistant"}
+                if current_content:
+                    assistant_message["content"] = current_content
+                    preview = (
+                        f"{current_content[:100]}..."
+                        if len(current_content) > 100
+                        else current_content
+                    )
+                    logger.info(f"LLM 文本输出: {preview}")
+
+                if tool_calls_dict:
+                    tool_calls = list(tool_calls_dict.values())
+                    assistant_message["tool_calls"] = tool_calls
+                    if not current_content:
+                        assistant_message["content"] = None
+                    run_state.messages.append(assistant_message)
+
+                    for tool_call in tool_calls:
+                        function_name = tool_call["function"]["name"]
+                        arguments_str = tool_call["function"]["arguments"]
+
+                        logger.info(f"🔧 准备执行工具: {function_name} | 原始参数: {arguments_str}")
+                        yield json.dumps(
+                            {"event": "tool", "data": f"执行动作: {function_name}"},
+                            ensure_ascii=False,
+                        )
+
+                        result, parsed_args, is_error = await self.tool_registry.execute(
+                            function_name, arguments_str
+                        )
+                        run_state.record_tool_call(function_name, parsed_args, is_error=is_error)
+                        if function_name == "get_schema_tool" and not is_error:
+                            run_state.fetched_tables.update(parsed_args.get("table_names", []))
+
+                        preview_res = f"{result[:200]}..." if len(result) > 200 else result
+                        logger.info(f"✅ 工具 {function_name} 执行结果: {preview_res}")
+
+                        run_state.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call["id"],
+                                "name": function_name,
+                                "content": result,
+                            }
+                        )
+                    continue
+
+                run_state.messages.append(assistant_message)
+                logger.info("✨ Agent 完成推理过程。")
+                yield json.dumps(
+                    {"event": "final_messages", "data": run_state.messages},
+                    ensure_ascii=False,
+                )
+                return
+
+            except Exception as e:
+                logger.error(f"Agent 流式执行异常: {e}")
+                yield json.dumps(
+                    {
+                        "event": "error",
+                        "data": "抱歉，处理您的问题时发生了内部错误，请稍后重试。",
+                    },
+                    ensure_ascii=False,
+                )
+                return
+
+        yield json.dumps(
+            {"event": "error", "data": "达到最大推理轮数，未能生成最终回答。"},
+            ensure_ascii=False,
+        )
+
+    @staticmethod
+    def _accumulate_tool_call_chunks(tool_calls_dict: dict[int, dict], tool_call_chunks: list) -> None:
+        """聚合流式返回的 tool_calls 分片，兼容后续 chunk 补传 id/name 的模型。"""
+        for tc_chunk in tool_call_chunks:
+            idx = tc_chunk.index
+            if idx not in tool_calls_dict:
+                tool_calls_dict[idx] = {
+                    "id": tc_chunk.id or "",
+                    "type": "function",
+                    "function": {
+                        "name": (tc_chunk.function.name if tc_chunk.function else "") or "",
+                        "arguments": "",
+                    },
+                }
+            else:
+                if tc_chunk.id and not tool_calls_dict[idx]["id"]:
+                    tool_calls_dict[idx]["id"] = tc_chunk.id
+                if tc_chunk.function and tc_chunk.function.name and not tool_calls_dict[idx]["function"]["name"]:
+                    tool_calls_dict[idx]["function"]["name"] = tc_chunk.function.name
+
+            if tc_chunk.function and tc_chunk.function.arguments:
+                tool_calls_dict[idx]["function"]["arguments"] += tc_chunk.function.arguments
