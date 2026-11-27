@@ -8,6 +8,8 @@ from typing import List
 from db.schema_extractor import get_schema_extractor
 from db.executor import execute_query
 from rag.retriever import get_retriever
+from schemas.schemas import TableSchema
+from security.permissions import get_current_policy
 from security.sql_validator import PROTECTED_TABLES
 from loguru import logger
 
@@ -31,25 +33,30 @@ def list_tables_tool(filter_query: str = None, top_k: int = 5) -> List[str]:
         List[str]: 相关表名列表
     """
     try:
+        policy = get_current_policy()
+        allowed_tables = policy.allowed_tables if policy is not None else None
+
         if filter_query:
             logger.info(f"使用 RAG 检索相关表: '{filter_query}', top_k={top_k}")
             relevant_tables = get_retriever().retrieve_related_schemas(
-                filter_query, n_results=top_k
+                filter_query, n_results=top_k, allowed_tables=allowed_tables
             )
             relevant_tables = [
                 t for t in relevant_tables if t.lower() not in PROTECTED_TABLES
             ]
+            if policy is not None:
+                relevant_tables = policy.filter_tables(relevant_tables)
             if relevant_tables:
                 return relevant_tables
-            logger.warning("RAG 未返回结果，回退到显示所有表。")
+            logger.warning("RAG 未返回结果，回退到显示当前用户有权访问的表。")
 
-        # 未提供 filter_query 或 RAG 失败时，返回全部业务表
+        all_tables = get_schema_extractor().get_all_table_names()
+        if policy is not None:
+            return policy.filter_tables(all_tables)
+
+        # 无权限上下文时（离线兼容），返回全部非受保护表名
         logger.info("未提供检索词，返回数据库全部业务表名")
-        return [
-            t
-            for t in get_schema_extractor().get_all_table_names()
-            if t.lower() not in PROTECTED_TABLES
-        ]
+        return [t for t in all_tables if t.lower() not in PROTECTED_TABLES]
     except Exception as e:
         logger.error(f"list_tables_tool 错误: {e}")
         return []
@@ -69,12 +76,32 @@ def get_schema_tool(table_names: List[str]) -> str:
         str: 包含字段、类型、注释及外键定义的文本。
     """
     schemas_text = []
+    policy = get_current_policy()
     try:
         for table in table_names:
-            if table.strip("`").lower() in PROTECTED_TABLES:
+            clean_table = table.strip("`")
+            if clean_table.lower() in PROTECTED_TABLES:
                 schemas_text.append(f"错误: 无权查看受保护的系统表 `{table}` 的结构。")
                 continue
-            schema = get_schema_extractor().get_table_schema(table)
+            if policy is not None and not policy.is_table_allowed(clean_table):
+                schemas_text.append(f"错误: 无权查看表 `{table}` 的结构。")
+                continue
+
+            schema = get_schema_extractor().get_table_schema(clean_table)
+            hidden_cols = policy.get_hidden_columns(clean_table) if policy is not None else frozenset()
+            if hidden_cols:
+                schema = TableSchema(
+                    name=schema.name,
+                    description=schema.description,
+                    columns=[
+                        col for col in schema.columns if col.name.lower() not in hidden_cols
+                    ],
+                    foreign_keys=[
+                        fk
+                        for fk in schema.foreign_keys
+                        if fk.column.lower() not in hidden_cols
+                    ],
+                )
             schemas_text.append(schema.to_text_representation())
         return "\n\n".join(schemas_text)
     except Exception as e:

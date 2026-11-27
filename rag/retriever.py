@@ -9,6 +9,7 @@ from chromadb.utils import embedding_functions
 from config.settings import get_settings
 from loguru import logger
 from rank_bm25 import BM25Okapi
+from security.permissions import SYSTEM_PROTECTED_TABLES
 import jieba
 import re
 
@@ -61,66 +62,102 @@ class SchemaRetriever:
         # 3. 过滤掉无用字符和单字符（防止噪音）
         return [w for w in words if w.strip() and len(w) > 1]
 
-    def retrieve_related_schemas(self, query: str, n_results: int = 5) -> list[str]:
+    def retrieve_related_schemas(
+        self,
+        query: str,
+        n_results: int = 5,
+        allowed_tables: set[str] | frozenset[str] | None = None,
+    ) -> list[str]:
         """
         混合检索：Vector + BM25，使用 RRF (Reciprocal Rank Fusion) 融合。
+        支持在 Vector 与 BM25 阶段前置过滤权限白名单（Pre-filtering），
+        防止无权表占满 Top-K 导致过滤后召回为空。
 
         Args:
             query: 用户的自然语言查询
             n_results: 返回最终结果的数量
+            allowed_tables: 允许访问的物理表名集合；None 表示仅排除系统保护表。
 
         Returns:
             list[str]: 相关表名列表
         """
+        if allowed_tables is not None and len(allowed_tables) == 0:
+            return []
+
+        allowed_lower = (
+            {t.strip("`").lower() for t in allowed_tables}
+            if allowed_tables is not None
+            else None
+        )
+
+        def _is_permitted(table_id: str) -> bool:
+            t_low = (table_id or "").strip("`").lower()
+            if not t_low or t_low in SYSTEM_PROTECTED_TABLES:
+                return False
+            if allowed_lower is not None:
+                return t_low in allowed_lower
+            return True
+
+        vector_ids: list[str] = []
         try:
-            # 1. 向量检索 (Vector Search)
-            # 取多一点结果用于后续融合，防止 Top-K 溢出
+            # 1. 向量检索 (Vector Search, 前置 metadata 过滤)
+            if allowed_tables is not None:
+                permitted_list = sorted(
+                    t for t in allowed_tables if t.strip("`").lower() not in SYSTEM_PROTECTED_TABLES
+                )
+                if not permitted_list:
+                    return []
+                where_filter = {"table_name": {"$in": permitted_list}}
+                vector_n = min(n_results * 2, len(permitted_list), 20)
+            else:
+                where_filter = {"table_name": {"$nin": sorted(SYSTEM_PROTECTED_TABLES)}}
+                vector_n = min(n_results * 2, 20)
+
             vector_res = self.collection.query(
                 query_texts=[query],
-                n_results=min(n_results * 2, 20),
+                n_results=max(1, vector_n),
+                where=where_filter,
             )
-            vector_ids = vector_res["ids"][0] if vector_res and vector_res["ids"] else []
+            raw_vector_ids = vector_res["ids"][0] if vector_res and vector_res["ids"] else []
+            vector_ids = [tid for tid in raw_vector_ids if _is_permitted(tid)]
 
-            # 2. 关键词检索 (BM25)
+            # 2. 关键词检索 (BM25, 融合前前置过滤)
             bm25_ids = []
             if self.bm25:
                 tokenized_query = self._tokenize(query)
                 scores = self.bm25.get_scores(tokenized_query)
-                # 获取排名前列的索引
+                candidate_indices = [
+                    i for i, tid in enumerate(self.all_ids) if _is_permitted(tid)
+                ]
                 top_n_indices = sorted(
-                    range(len(scores)), key=lambda i: scores[i], reverse=True
+                    candidate_indices, key=lambda i: scores[i], reverse=True
                 )[: min(n_results * 2, 20)]
-                # 只保留得分大于 0 的
                 bm25_ids = [self.all_ids[i] for i in top_n_indices if scores[i] > 0]
 
             # 3. RRF 融合 (Reciprocal Rank Fusion)
-            # RRF Score = sum(1 / (k + rank + 1))
             rrf_map = {}
-            k = 60  # RRF 论文推荐的标准参数
+            k = 60
 
-            # 计算向量检索的排名得分
             for rank, table_id in enumerate(vector_ids):
                 rrf_map[table_id] = rrf_map.get(table_id, 0) + 1.0 / (k + rank + 1)
 
-            # 计算 BM25 检索的排名得分
             for rank, table_id in enumerate(bm25_ids):
                 rrf_map[table_id] = rrf_map.get(table_id, 0) + 1.0 / (k + rank + 1)
 
-            # 如果没有任何召回结果，返回空
             if not rrf_map:
                 return []
 
-            # 按融合得分从高到低排序，取前 n_results 个
             sorted_results = sorted(rrf_map.items(), key=lambda x: x[1], reverse=True)
             final_ids = [x[0] for x in sorted_results[:n_results]]
 
-            logger.info(f"RAG 混合检索命中 (Vector={len(vector_ids)}, BM25={len(bm25_ids)}) -> Final: {final_ids}")
+            logger.info(
+                f"RAG 混合检索命中 (Vector={len(vector_ids)}, BM25={len(bm25_ids)}) -> Final: {final_ids}"
+            )
             return final_ids
 
         except Exception as e:
             logger.error(f"RAG 混合检索错误: {e}")
-            # 出错时降级回原始检索结果（如果存在）或空
-            return vector_ids[:n_results] if "vector_ids" in locals() else []
+            return [tid for tid in vector_ids if _is_permitted(tid)][:n_results]
 
 
 @lru_cache()

@@ -17,7 +17,13 @@ class InvalidCredentialsError(ValueError):
     """用户名或密码错误异常"""
 
 
-def register_user(db: Session, username: str, password: str) -> User:
+def register_user(
+    db: Session,
+    username: str,
+    password: str,
+    role: str = "admin",
+    attributes: dict | None = None,
+) -> User:
     """注册新用户；若用户名已存在则抛出 UsernameAlreadyExistsError。"""
     existing = db.query(User).filter(User.username == username).first()
     if existing:
@@ -26,6 +32,8 @@ def register_user(db: Session, username: str, password: str) -> User:
     new_user = User(
         username=username,
         password_hash=get_password_hash(password),
+        role=role,
+        attributes=attributes,
     )
     db.add(new_user)
     db.commit()

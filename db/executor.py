@@ -5,22 +5,47 @@
 
 from sqlalchemy import text
 from db.engine import engine
+from security.context import get_current_user_context
+from security.data_masking import get_data_masker
+from security.permissions import get_current_policy
 from security.sql_validator import ensure_select_limit, validate_sql
 from exceptions import SQLValidationError, DatabaseExecutionError
 from loguru import logger
 import pandas as pd
 
 
+def _log_sql_audit(
+    sql_query: str,
+    status: str,
+    row_count: int = 0,
+    masked_cols: list[str] | None = None,
+    error: str | None = None,
+) -> None:
+    """记录结构化 SQL 执行审计日志"""
+    user_ctx = get_current_user_context()
+    user_id = user_ctx.user_id if user_ctx else "anonymous"
+    role = user_ctx.role if user_ctx else "none"
+    compact_sql = " ".join((sql_query or "").split())[:300]
+    logger.info(
+        f"SQL_AUDIT | user_id={user_id} role={role} status={status} "
+        f"rows={row_count} masked_cols={masked_cols or []} sql={compact_sql!r}"
+        + (f" error={error!r}" if error else "")
+    )
+
+
 def execute_query(sql_query: str, max_rows: int = 20) -> str:
     """
-    安全执行 SQL 查询并返回 Markdown 格式结果。
+    安全执行 SQL 查询并返回脱敏后的 Markdown 格式结果。
 
-    流程：sqlglot AST 校验 → 自动 LIMIT 注入 → 超时保护执行 → 截断 → Markdown 格式化
+    流程：权限策略 + sqlglot AST 校验 → 自动 LIMIT 注入 → 超时保护执行 → 字段脱敏 → 审计日志 → Markdown
     """
-    # 1. 安全校验
+    policy = get_current_policy()
+
+    # 1. 安全与权限校验
     try:
-        validate_sql(sql_query)
+        validate_sql(sql_query, policy=policy)
     except SQLValidationError as e:
+        _log_sql_audit(sql_query, status="blocked", error=str(e))
         return f"错误: {e}"
 
     safe_sql = ensure_select_limit(sql_query, default_limit=max(max_rows, 50))
@@ -36,10 +61,19 @@ def execute_query(sql_query: str, max_rows: int = 20) -> str:
             rows = result.fetchmany(max_rows)
 
             if not rows:
+                _log_sql_audit(safe_sql, status="ok", row_count=0)
                 return "未找到结果。"
 
             df = pd.DataFrame(rows, columns=result.keys())
-            return df.to_markdown(index=False)
+            masked_df, masked_cols = get_data_masker().mask_dataframe(df)
+            _log_sql_audit(
+                safe_sql,
+                status="ok",
+                row_count=len(masked_df),
+                masked_cols=masked_cols,
+            )
+            return masked_df.to_markdown(index=False)
     except Exception as e:
         logger.error(f"SQL 执行错误: {e}")
+        _log_sql_audit(safe_sql, status="error", error=str(e))
         return f"数据库错误: {str(e)}。请检查表名和字段名是否存在。"

@@ -15,6 +15,7 @@ from loguru import logger
 from config.logging import setup_logging
 from config.settings import get_settings
 from db.engine import engine
+from db.permission_init import ensure_permission_schema_and_seed
 from db.session_store import session_store
 from routers.auth import router as auth_router
 from routers.chat import router as chat_router
@@ -26,6 +27,7 @@ setup_logging(level=get_settings().log_level)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """管理应用启动与优雅停机资源释放。"""
+    ensure_permission_schema_and_seed()
     logger.info("Text-to-SQL Agent API 启动完成")
     try:
         yield

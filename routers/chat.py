@@ -13,6 +13,7 @@ from db.models import User
 from db.session_store import session_store
 from schemas.api import ChatRequest
 from security.auth import get_current_user
+from security.context import bind_user_context, build_user_context_from_user
 from services.session_service import (
     SessionOwnershipError,
     acheck_session_ownership,
@@ -62,52 +63,55 @@ async def chat_endpoint(
         await session_store.arelease_session_lock(session_id, lock_token)
         raise
 
+    user_ctx = build_user_context_from_user(current_user)
+
     async def stream_generator():
-        try:
-            yield f'data: {{"event": "session", "data": "{session_id}"}}\n\n'
-
-            # 实时沉淀会话元数据与本轮用户输入，即使后续异常中断也不丢进度
+        with bind_user_context(user_ctx):
             try:
-                await aensure_session_metadata(session_id, current_user.id, request.message)
-                await message_log_store.aappend_message(
-                    session_id, {"role": "user", "content": request.message}
-                )
-            except Exception as e:
-                logger.error(f"初始化会话元数据或追加用户消息失败 [{session_id}]: {e}")
+                yield f'data: {{"event": "session", "data": "{session_id}"}}\n\n'
 
-            messages = None
-            try:
-                async for chunk_str in get_agent().stream_run(request.message, history=history):
-                    try:
-                        chunk_data = json.loads(chunk_str)
-                        event_name = chunk_data.get("event")
-                        if event_name == "message_append":
-                            msg_payload = chunk_data.get("data")
-                            if isinstance(msg_payload, dict):
-                                await message_log_store.aappend_message(session_id, msg_payload)
-                            continue
-                        if event_name == "final_messages":
-                            messages = chunk_data.get("data")
-                            continue
-                    except Exception:
-                        pass
-                    yield f"data: {chunk_str}\n\n"
-            except StopAsyncIteration:
-                pass
-            except Exception as e:
-                logger.error(f"流式分发过程中发生错误: {e}")
-                yield 'data: {"event": "error", "data": "系统内部错误"}\n\n'
+                # 实时沉淀会话元数据与本轮用户输入，即使后续异常中断也不丢进度
+                try:
+                    await aensure_session_metadata(session_id, current_user.id, request.message)
+                    await message_log_store.aappend_message(
+                        session_id, {"role": "user", "content": request.message}
+                    )
+                except Exception as e:
+                    logger.error(f"初始化会话元数据或追加用户消息失败 [{session_id}]: {e}")
 
-            if messages:
-                await aupdate_session_cache_and_touch(
-                    session_id=session_id,
-                    user_id=current_user.id,
-                    first_message=request.message,
-                    messages=messages,
-                )
+                messages = None
+                try:
+                    async for chunk_str in get_agent().stream_run(request.message, history=history):
+                        try:
+                            chunk_data = json.loads(chunk_str)
+                            event_name = chunk_data.get("event")
+                            if event_name == "message_append":
+                                msg_payload = chunk_data.get("data")
+                                if isinstance(msg_payload, dict):
+                                    await message_log_store.aappend_message(session_id, msg_payload)
+                                continue
+                            if event_name == "final_messages":
+                                messages = chunk_data.get("data")
+                                continue
+                        except Exception:
+                            pass
+                        yield f"data: {chunk_str}\n\n"
+                except StopAsyncIteration:
+                    pass
+                except Exception as e:
+                    logger.error(f"流式分发过程中发生错误: {e}")
+                    yield 'data: {"event": "error", "data": "系统内部错误"}\n\n'
 
-            yield 'data: {"event": "done"}\n\n'
-        finally:
-            await session_store.arelease_session_lock(session_id, lock_token)
+                if messages:
+                    await aupdate_session_cache_and_touch(
+                        session_id=session_id,
+                        user_id=current_user.id,
+                        first_message=request.message,
+                        messages=messages,
+                    )
+
+                yield 'data: {"event": "done"}\n\n'
+            finally:
+                await session_store.arelease_session_lock(session_id, lock_token)
 
     return StreamingResponse(stream_generator(), media_type="text/event-stream")
