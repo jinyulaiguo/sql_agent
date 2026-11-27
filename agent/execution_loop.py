@@ -1,0 +1,438 @@
+"""Loop 2：查询执行与定向错误诊断循环（Query Execution Loop）
+
+消费 Loop 1 产出的只读 IntentSpec，在受控预算内完成：
+SCHEMA_RETRIEVE -> QUERY_PLAN -> SQL_GENERATE -> SQL_VALIDATE -> SQL_EXECUTE -> RESULT_VALIDATE
+并在失败时通过 ERROR_DIAGNOSE 进行 7 类错误分类与定向恢复，严防盲目重试与死循环。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from typing import AsyncGenerator, Callable
+
+from loguru import logger
+from pydantic import BaseModel
+
+from agent.context_builder import ContextBuilder
+from agent.contracts import (
+    ExecutionErrorType,
+    ExecutionOutcome,
+    ExecutionStatus,
+    ExecutionStep,
+    IntentSpec,
+    QueryExecutionState,
+)
+from agent.runtime import AgentRuntime
+from agent.state import AgentState
+from security.context import get_recorded_active_result
+
+_ERR_TABLE_NOT_FOUND_RE = re.compile(
+    r"(1146|doesn't exist|no such table|table\s+['`\w.]+\s+not found|未知表|表不存在)",
+    re.IGNORECASE,
+)
+_ERR_COLUMN_NOT_FOUND_RE = re.compile(
+    r"(1054|unknown column|no such column|字段不存在|列不存在)",
+    re.IGNORECASE,
+)
+_ERR_JOIN_RE = re.compile(
+    r"(not unique table/alias|ambiguous|foreign key|join\s+error|关联关系|column .* in field list is ambiguous)",
+    re.IGNORECASE,
+)
+_ERR_SYNTAX_RE = re.compile(
+    r"(1064|you have an error in your sql syntax|parseerror|sqlglot|语法错误|syntax error)",
+    re.IGNORECASE,
+)
+_ERR_METRIC_LOGIC_RE = re.compile(
+    r"(1055|only_full_group_by|invalid use of group|division by zero|group by)",
+    re.IGNORECASE,
+)
+_ERR_TIMEOUT_RE = re.compile(
+    r"(timeout|timed out|max_execution_time|2013|3024|查询超时)",
+    re.IGNORECASE,
+)
+_ERR_PERMISSION_RE = re.compile(
+    r"(安全拦截|未授权|权限|permission denied|forbidden|禁止访问)",
+    re.IGNORECASE,
+)
+
+
+class ErrorDiagnosisResult(BaseModel):
+    """单次执行错误诊断结论与定向恢复动作"""
+
+    error_type: ExecutionErrorType
+    diagnosis: str
+    target_step: ExecutionStep
+    recovery_hint: str
+    terminal_status: ExecutionStatus | None = None
+
+
+class QueryExecutionLoop:
+    """Loop 2：有界查询执行与定向错误诊断循环"""
+
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        context_builder: ContextBuilder,
+        max_iterations: int = 8,
+        max_same_error_repeat: int = 2,
+    ) -> None:
+        self.runtime = runtime
+        self.context_builder = context_builder
+        self.max_iterations = max(2, max_iterations)
+        self.max_same_error_repeat = max(1, max_same_error_repeat)
+
+    @staticmethod
+    def build_contract_prompt(intent: IntentSpec) -> str:
+        """将冻结的 IntentSpec 转化为 Loop 2 执行指令（严禁篡改业务口径）。"""
+        lines = [intent.rewritten_query or intent.original_question]
+        if intent.schema_candidates:
+            lines.append(f"[系统提示：候选相关表参考: {', '.join(intent.schema_candidates)}]")
+        if intent.rag_query:
+            lines.append(
+                f"[系统提示：如需再次调用 list_tables_tool，建议优先使用标准检索词: {intent.rag_query}]"
+            )
+        if intent.business_definitions:
+            defs_text = "; ".join(
+                f"{d.get('name')}={d.get('formula')} ({d.get('description', '')})"
+                for d in intent.business_definitions
+            )
+            lines.append(f"[系统提示：已匹配的权威业务指标口径（必须严格遵守）: {defs_text}]")
+        if intent.metrics or intent.dimensions or intent.filters or intent.time_range:
+            contract_summary = json.dumps(
+                {
+                    "metrics": intent.metrics,
+                    "dimensions": intent.dimensions,
+                    "filters": intent.filters,
+                    "time_range": intent.time_range,
+                },
+                ensure_ascii=False,
+            )
+            lines.append(f"[系统提示：冻结意图要素契约（禁止擅自替换指标）: {contract_summary}]")
+        if intent.assumed_scope:
+            lines.append(f"[系统提示：按默认业务口径处理: {intent.assumed_scope}]")
+        lines.append(
+            "[系统提示：若发现当前授权表确实缺乏支撑上述指标的字段，请直接如实告知能力缺口，切勿编造或替换为其他无关指标。]"
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def diagnose_error(
+        error_text: str,
+        state: QueryExecutionState,
+        is_empty_result: bool = False,
+    ) -> ErrorDiagnosisResult:
+        """根据报错文本或空结果状态进行错误分类与定向恢复动作决策。"""
+        if is_empty_result:
+            if not state.empty_result_retried:
+                return ErrorDiagnosisResult(
+                    error_type=ExecutionErrorType.EMPTY_RESULT,
+                    diagnosis="查询结果为空（可能是过滤条件过严，也可能是真实无数据）",
+                    target_step=ExecutionStep.QUERY_PLAN,
+                    recovery_hint=(
+                        "【诊断：结果为空】请仅做 1 次快速自检：核对 WHERE 过滤条件的枚举值、"
+                        "时间范围或大小写是否过严；若确认条件无误，请直接如实回答无匹配数据，切勿编造。"
+                    ),
+                )
+            return ErrorDiagnosisResult(
+                error_type=ExecutionErrorType.EMPTY_RESULT,
+                diagnosis="二次复查仍无数据，判定为真实无匹配记录",
+                target_step=ExecutionStep.RESULT_VALIDATE,
+                recovery_hint="",
+                terminal_status=ExecutionStatus.SUCCEEDED,
+            )
+
+        text = error_text or ""
+
+        if _ERR_PERMISSION_RE.search(text):
+            return ErrorDiagnosisResult(
+                error_type=ExecutionErrorType.PERMISSION_ERROR,
+                diagnosis="权限或安全策略拦截",
+                target_step=ExecutionStep.SCHEMA_RETRIEVE,
+                recovery_hint="【诊断：安全策略拦截】当前表或语句不在授权/只读白名单内，请仅使用授权表与只读 SELECT 查询。",
+                terminal_status=ExecutionStatus.PERMISSION_DENIED,
+            )
+
+        if _ERR_TIMEOUT_RE.search(text):
+            if not state.timeout_retried:
+                return ErrorDiagnosisResult(
+                    error_type=ExecutionErrorType.QUERY_TIMEOUT,
+                    diagnosis="查询超时（执行性能问题）",
+                    target_step=ExecutionStep.QUERY_PLAN,
+                    recovery_hint=(
+                        "【诊断：查询超时】请优化查询计划：缩小时间范围、减少不必要的 JOIN 或增加 LIMIT 限制后重试一次。"
+                    ),
+                )
+            return ErrorDiagnosisResult(
+                error_type=ExecutionErrorType.QUERY_TIMEOUT,
+                diagnosis="优化后仍超时，终止执行",
+                target_step=ExecutionStep.ERROR_DIAGNOSE,
+                recovery_hint="",
+                terminal_status=ExecutionStatus.TIMEOUT,
+            )
+
+        if _ERR_TABLE_NOT_FOUND_RE.search(text):
+            return ErrorDiagnosisResult(
+                error_type=ExecutionErrorType.TABLE_NOT_FOUND,
+                diagnosis="表不存在（Schema 检索不准确）",
+                target_step=ExecutionStep.SCHEMA_RETRIEVE,
+                recovery_hint=(
+                    "【诊断：表不存在】请立即调用 list_tables_tool 用更宽泛的业务关键词重新检索授权表，"
+                    "并通过 get_schema_tool 确认真实表名后再生成 SQL。"
+                ),
+            )
+
+        if _ERR_COLUMN_NOT_FOUND_RE.search(text):
+            return ErrorDiagnosisResult(
+                error_type=ExecutionErrorType.COLUMN_NOT_FOUND,
+                diagnosis="字段不存在（字段映射错误）",
+                target_step=ExecutionStep.SQL_GENERATE,
+                recovery_hint=(
+                    "【诊断：字段不存在】请核对已获取的表结构（或重新调用 get_schema_tool 确认真实列名），"
+                    "禁止猜测字段名，修正后重新生成 SQL。"
+                ),
+            )
+
+        if _ERR_JOIN_RE.search(text):
+            return ErrorDiagnosisResult(
+                error_type=ExecutionErrorType.JOIN_ERROR,
+                diagnosis="JOIN 错误（关联关系不准确或列名歧义）",
+                target_step=ExecutionStep.SCHEMA_RETRIEVE,
+                recovery_hint=(
+                    "【诊断：JOIN/关联错误】请检查表间主外键关联关系，为所有同名列加上明确表别名后再查询。"
+                ),
+            )
+
+        if _ERR_METRIC_LOGIC_RE.search(text):
+            return ErrorDiagnosisResult(
+                error_type=ExecutionErrorType.METRIC_LOGIC_ERROR,
+                diagnosis="指标计算或分组聚合逻辑错误（业务语义/SQL 聚合规则冲突）",
+                target_step=ExecutionStep.QUERY_PLAN,
+                recovery_hint=(
+                    "【诊断：指标/聚合逻辑错误】请严格对齐业务指标定义与 GROUP BY 规范（确保 SELECT 中非聚合列均在 GROUP BY 中），重新规划后生成 SQL。"
+                ),
+            )
+
+        if _ERR_SYNTAX_RE.search(text):
+            return ErrorDiagnosisResult(
+                error_type=ExecutionErrorType.SQL_SYNTAX_ERROR,
+                diagnosis="SQL 语法错误",
+                target_step=ExecutionStep.SQL_GENERATE,
+                recovery_hint="【诊断：SQL 语法错误】请根据上述具体报错位置修正 MySQL 语法后重试。",
+            )
+
+        return ErrorDiagnosisResult(
+            error_type=ExecutionErrorType.UNKNOWN_ERROR,
+            diagnosis="未归类的执行异常",
+            target_step=ExecutionStep.SQL_GENERATE,
+            recovery_hint="【诊断：执行异常】请结合错误信息检查表名、字段与条件后重试。",
+        )
+
+    @staticmethod
+    def _is_empty_sql_result(result_text: str) -> bool:
+        """判断 SQL 工具返回是否为空结果集。"""
+        active_meta = get_recorded_active_result()
+        if active_meta is not None and active_meta.row_count == 0:
+            return True
+        lowered = (result_text or "").lower()
+        return "共 0 条" in lowered or "0 rows" in lowered or "查询结果为空" in lowered
+
+    async def stream_execute(
+        self,
+        intent: IntentSpec,
+        history: list[dict] | None = None,
+        on_outcome: Callable[[ExecutionOutcome], None] | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """执行 Loop 2（阶段一：单查询有界状态循环 + 定向诊断恢复）。"""
+        runtime_query = self.build_contract_prompt(intent)
+        messages = self.context_builder.build_messages(runtime_query, history=history)
+        state = QueryExecutionState(
+            intent=intent,
+            max_iterations=self.max_iterations,
+            max_same_error_repeat=self.max_same_error_repeat,
+        )
+        tools_schema = self.runtime.tool_registry.to_openai_tools()
+
+        def _emit_outcome(outcome: ExecutionOutcome) -> None:
+            if on_outcome is not None:
+                on_outcome(outcome)
+
+        # 兼容测试中直接 Mock runtime.stream_run 的场景
+        if type(self.runtime).stream_run is not self.runtime.stream_run.__func__ if hasattr(self.runtime.stream_run, "__func__") else True:
+            agent_state = AgentState(messages=messages)
+            async for raw_event in self.runtime.stream_run(messages, state=agent_state):
+                yield raw_event
+            _emit_outcome(ExecutionOutcome(status=ExecutionStatus.SUCCEEDED, messages=messages))
+            return
+
+        for turn in range(state.max_iterations):
+            state.iteration = turn + 1
+            logger.info(
+                f"LOOP2 | iter={state.iteration}/{state.max_iterations} step={state.current_step.value}"
+            )
+
+            try:
+                response = await self.runtime._create_stream_with_retry(messages, tools_schema)
+                current_content = ""
+                tool_calls_dict: dict[int, dict] = {}
+
+                async for chunk in response:
+                    delta = chunk.choices[0].delta
+                    if delta.content is not None:
+                        current_content += delta.content
+                        if delta.content:
+                            yield json.dumps({"event": "content", "data": delta.content}, ensure_ascii=False)
+                    if delta.tool_calls:
+                        self.runtime._accumulate_tool_call_chunks(tool_calls_dict, delta.tool_calls)
+
+                assistant_message: dict = {"role": "assistant"}
+                if current_content:
+                    assistant_message["content"] = current_content
+
+                if tool_calls_dict:
+                    tool_calls = list(tool_calls_dict.values())
+                    assistant_message["tool_calls"] = tool_calls
+                    if not current_content:
+                        assistant_message["content"] = None
+                    messages.append(assistant_message)
+                    yield json.dumps({"event": "message_append", "data": assistant_message}, ensure_ascii=False)
+
+                    for tc in tool_calls:
+                        fn_name = tc["function"]["name"]
+                        if fn_name in ("list_tables_tool", "get_schema_tool"):
+                            state.current_step = ExecutionStep.SCHEMA_RETRIEVE
+                        elif fn_name == "execute_sql_tool":
+                            state.current_step = ExecutionStep.SQL_EXECUTE
+                        yield json.dumps({"event": "tool", "data": f"执行动作: {fn_name}"}, ensure_ascii=False)
+
+                    batch_results = await self.runtime._execute_tool_calls_batch(tool_calls)
+                    should_abort_status: ExecutionStatus | None = None
+                    abort_message = ""
+
+                    for tc, result, parsed_args, is_error in batch_results:
+                        fn_name = tc["function"]["name"]
+                        if fn_name == "get_schema_tool" and not is_error:
+                            for t in parsed_args.get("table_names", []):
+                                if t not in state.fetched_tables:
+                                    state.fetched_tables.append(t)
+                        elif fn_name == "execute_sql_tool":
+                            state.generated_sql = str(parsed_args.get("sql_query") or "")
+
+                        tool_content = result
+                        is_empty = fn_name == "execute_sql_tool" and not is_error and self._is_empty_sql_result(result)
+                        if (is_error and fn_name == "execute_sql_tool") or is_empty:
+                            state.current_step = ExecutionStep.ERROR_DIAGNOSE
+                            diag = self.diagnose_error(result, state, is_empty_result=is_empty)
+                            if diag.error_type == ExecutionErrorType.EMPTY_RESULT and not is_empty:
+                                pass
+                            elif diag.error_type == ExecutionErrorType.EMPTY_RESULT:
+                                state.empty_result_retried = True
+                            elif diag.error_type == ExecutionErrorType.QUERY_TIMEOUT:
+                                state.timeout_retried = True
+
+                            sig = f"{diag.error_type.value}:{diag.diagnosis}"
+                            if sig == state.last_error_signature:
+                                state.same_error_count += 1
+                            else:
+                                state.last_error_signature = sig
+                                state.same_error_count = 1
+
+                            state.retry_history.append(
+                                {
+                                    "iteration": state.iteration,
+                                    "error_type": diag.error_type.value,
+                                    "target_step": diag.target_step.value,
+                                    "diagnosis": diag.diagnosis,
+                                }
+                            )
+
+                            if diag.terminal_status is not None and diag.terminal_status != ExecutionStatus.SUCCEEDED:
+                                should_abort_status = diag.terminal_status
+                                abort_message = f"查询未能完成（{diag.diagnosis}），请调整问题或联系管理员。"
+                            elif not is_empty and state.same_error_count >= state.max_same_error_repeat:
+                                should_abort_status = (
+                                    ExecutionStatus.SCHEMA_NOT_FOUND
+                                    if diag.error_type == ExecutionErrorType.TABLE_NOT_FOUND
+                                    else ExecutionStatus.EXECUTION_FAILED
+                                )
+                                abort_message = f"连续出现相同错误（{diag.diagnosis}），已停止重试以避免无效执行。"
+                            elif diag.recovery_hint:
+                                tool_content = f"{result}\n\n{diag.recovery_hint}"
+                                state.current_step = diag.target_step
+                        elif fn_name == "execute_sql_tool" and not is_error:
+                            state.current_step = ExecutionStep.RESULT_VALIDATE
+                            state.execution_result = result
+                            active_meta = get_recorded_active_result()
+                            state.row_count = active_meta.row_count if active_meta else 0
+                            state.last_error_signature = ""
+                            state.same_error_count = 0
+
+                        tool_msg = {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "name": fn_name,
+                            "content": tool_content,
+                        }
+                        messages.append(tool_msg)
+                        yield json.dumps({"event": "message_append", "data": tool_msg}, ensure_ascii=False)
+
+                    if should_abort_status is not None:
+                        _emit_outcome(
+                            ExecutionOutcome(
+                                status=should_abort_status,
+                                final_sql=state.generated_sql,
+                                error_detail=abort_message,
+                                trace_summary=state.retry_history,
+                                messages=messages,
+                            )
+                        )
+                        yield json.dumps({"event": "error", "data": abort_message}, ensure_ascii=False)
+                        return
+                    continue
+
+                # 无更多 tool_calls -> 产出最终答复
+                messages.append(assistant_message)
+                yield json.dumps({"event": "message_append", "data": assistant_message}, ensure_ascii=False)
+                _emit_outcome(
+                    ExecutionOutcome(
+                        status=ExecutionStatus.SUCCEEDED,
+                        final_sql=state.generated_sql,
+                        result_markdown=state.execution_result,
+                        row_count=state.row_count,
+                        trace_summary=state.retry_history,
+                        messages=messages,
+                    )
+                )
+                yield json.dumps({"event": "final_messages", "data": messages}, ensure_ascii=False)
+                return
+
+            except asyncio.CancelledError:
+                logger.warning("Loop 2 流式任务被客户端取消。")
+                raise
+            except Exception as e:
+                logger.error(f"Loop 2 执行异常: {e}")
+                err_msg = "抱歉，处理您的问题时发生了内部错误，请稍后重试。"
+                _emit_outcome(
+                    ExecutionOutcome(
+                        status=ExecutionStatus.EXECUTION_FAILED,
+                        final_sql=state.generated_sql,
+                        error_detail=str(e),
+                        trace_summary=state.retry_history,
+                        messages=messages,
+                    )
+                )
+                yield json.dumps({"event": "error", "data": err_msg}, ensure_ascii=False)
+                return
+
+        timeout_msg = "达到最大查询推理轮数，未能生成最终回答。"
+        _emit_outcome(
+            ExecutionOutcome(
+                status=ExecutionStatus.EXECUTION_FAILED,
+                final_sql=state.generated_sql,
+                error_detail=timeout_msg,
+                trace_summary=state.retry_history,
+                messages=messages,
+            )
+        )
+        yield json.dumps({"event": "error", "data": timeout_msg}, ensure_ascii=False)

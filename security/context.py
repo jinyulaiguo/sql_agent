@@ -131,6 +131,48 @@ def get_incoming_active_result() -> ActiveResultMeta | None:
     return _incoming_active_result_var.get()
 
 
+_incoming_pending_intent_var: ContextVar[dict[str, Any] | None] = ContextVar(
+    "incoming_pending_intent", default=None
+)
+_pending_intent_action_var: ContextVar[tuple[str, dict[str, Any] | None] | None] = ContextVar(
+    "pending_intent_action", default=None
+)
+
+
+@contextmanager
+def bind_incoming_pending_intent(
+    pending: dict[str, Any] | None,
+) -> Iterator[dict[str, Any] | None]:
+    """在请求作用域内绑定上一轮挂起的待确认 IntentSpec 快照。"""
+    token = _incoming_pending_intent_var.set(pending)
+    action_token = _pending_intent_action_var.set(None)
+    try:
+        yield pending
+    finally:
+        _pending_intent_action_var.reset(action_token)
+        _incoming_pending_intent_var.reset(token)
+
+
+def get_incoming_pending_intent() -> dict[str, Any] | None:
+    """读取当前请求绑定的上一轮挂起 IntentSpec。"""
+    return _incoming_pending_intent_var.get()
+
+
+def record_pending_intent(pending: dict[str, Any]) -> None:
+    """标记本轮需要挂起保存待确认 IntentSpec。"""
+    _pending_intent_action_var.set(("set", pending))
+
+
+def clear_pending_intent() -> None:
+    """标记本轮需清除此前挂起的待确认 IntentSpec。"""
+    _pending_intent_action_var.set(("clear", None))
+
+
+def get_pending_intent_action() -> tuple[str, dict[str, Any] | None] | None:
+    """读取本轮对挂起 IntentSpec 的持久化动作（set / clear / None）。"""
+    return _pending_intent_action_var.get()
+
+
 def build_user_context_from_user(user: Any) -> UserContext:
     """从 ORM User 对象抽取纯内存不可变 UserContext，避免流式阶段触发 Detached 访问。"""
     attrs = getattr(user, "attributes", None)

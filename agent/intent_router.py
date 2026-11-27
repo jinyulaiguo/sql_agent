@@ -14,12 +14,13 @@ import json
 from pathlib import Path
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
+from agent.contracts import IntentSpec
 from config.settings import get_settings
 from security.context import ActiveResultMeta
 
@@ -46,6 +47,11 @@ class IntentDecision(BaseModel):
     needs_full_data: bool = False
     required_columns: list[str] = Field(default_factory=list)
     reason_code: str = ""
+    metrics: list[str] = Field(default_factory=list)
+    dimensions: list[str] = Field(default_factory=list)
+    filters: list[dict[str, Any]] = Field(default_factory=list)
+    time_range: dict[str, Any] | None = None
+    task_mode: Literal["single_query", "report"] = "single_query"
 
 
 _GREETING_RE = re.compile(
@@ -77,6 +83,7 @@ def _strip_json_fences(raw: str) -> str:
 
 
 _DEFAULT_SYNONYMS_PATH = Path(__file__).resolve().parent.parent / "config" / "synonyms.json"
+_DEFAULT_METRICS_PATH = Path(__file__).resolve().parent.parent / "config" / "metrics.json"
 
 
 def _load_synonyms_config(path: Path = _DEFAULT_SYNONYMS_PATH) -> dict[str, list[dict[str, Any]]]:
@@ -85,6 +92,15 @@ def _load_synonyms_config(path: Path = _DEFAULT_SYNONYMS_PATH) -> dict[str, list
             return json.loads(path.read_text(encoding="utf-8"))
     except Exception as e:
         logger.warning(f"加载同义词配置失败 ({path}): {e}")
+    return {}
+
+
+def _load_metrics_config(path: Path = _DEFAULT_METRICS_PATH) -> dict[str, list[dict[str, Any]]]:
+    try:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning(f"加载业务指标字典失败 ({path}): {e}")
     return {}
 
 
@@ -206,6 +222,9 @@ class IntentRouter:
             '"rag_query": "<去口语化的规范RAG检索词>", '
             '"assumed_scope": "<仅C2填写默认口径说明，否则空串>", '
             '"clarify_options": ["<仅A3填写选项>"], '
+            '"metrics": ["<指标名>"], "dimensions": ["<维度名>"], '
+            '"filters": [{"field": "<字段/概念>", "op": "=", "value": "<值>"}], '
+            '"time_range": null, '
             '"needs_full_data": false, "required_columns": [], "reason_code": "<简短英文原因>"}'
         )
 
@@ -352,3 +371,218 @@ class IntentRouter:
             )
 
         return ""
+
+
+class IntentResolutionResult(BaseModel):
+    """Loop 1 输出给 Outer Workflow 的意图消解结果"""
+
+    action: Literal["TERMINAL", "REPROCESS", "NEED_CONFIRM", "CONFIRMED"]
+    decision: IntentDecision
+    intent_spec: IntentSpec | None = None
+    used_fallback: bool = False
+
+
+class IntentResolutionLoop:
+    """Loop 1：意图理解与结构化契约构建循环（Intent Resolution Loop）
+
+    结合 RBAC 过滤后的 Schema RAG 与业务指标字典，将用户模糊输入转化为冻结的 IntentSpec；
+    若存在多指标/多口径硬歧义则产出待确认快照，挂起等待用户选择后恢复。
+    """
+
+    def __init__(
+        self,
+        router: IntentRouter,
+        metrics_path: Path = _DEFAULT_METRICS_PATH,
+    ) -> None:
+        self.router = router
+        self._metrics_by_domain = _load_metrics_config(metrics_path)
+
+    def load_scoped_metrics(
+        self,
+        domain_summary: dict[str, list[str]] | None,
+        allowed_tables: frozenset[str] | set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """仅加载当前用户有权访问的业务域及授权表对应的指标定义，严禁存在性泄露。"""
+        if not self._metrics_by_domain or not domain_summary:
+            return []
+        allowed_domains = set(domain_summary.keys())
+        matched: list[dict[str, Any]] = []
+        for domain, entries in self._metrics_by_domain.items():
+            if domain not in allowed_domains:
+                continue
+            for entry in entries or []:
+                req_tables = entry.get("tables") or []
+                if allowed_tables is not None and any(t not in allowed_tables for t in req_tables):
+                    continue
+                matched.append(entry)
+        return matched
+
+    def match_relevant_metrics(
+        self,
+        query_text: str,
+        scoped_metrics: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """根据问题文本匹配相关的标准业务指标口径。"""
+        if not query_text or not scoped_metrics:
+            return []
+        lowered = query_text.lower()
+        hits: list[dict[str, Any]] = []
+        for entry in scoped_metrics:
+            name = str(entry.get("name") or "")
+            aliases = [str(a) for a in (entry.get("aliases") or [])]
+            if (name and name.lower() in lowered) or any(a.lower() in lowered for a in aliases):
+                hits.append(entry)
+        return hits
+
+    async def resolve(
+        self,
+        user_query: str,
+        history: list[dict] | None,
+        domain_summary: dict[str, list[str]],
+        allowed_tables: frozenset[str] | set[str] | None,
+        active_result: ActiveResultMeta | None,
+        pending_intent: IntentSpec | None = None,
+        schema_candidates: list[str] | None = None,
+    ) -> IntentResolutionResult:
+        """执行意图消解，产出 TERMINAL / REPROCESS / NEED_CONFIRM / CONFIRMED。"""
+        scoped_metrics = self.load_scoped_metrics(domain_summary, allowed_tables)
+
+        # 1. 若存在挂起的待确认意图（Human-in-the-Loop 恢复）
+        if pending_intent is not None:
+            l1_check = self.router.classify_l1(user_query)
+            if l1_check is not None:
+                return IntentResolutionResult(
+                    action="TERMINAL",
+                    decision=l1_check,
+                    intent_spec=None,
+                    used_fallback=False,
+                )
+
+            selected_text = (user_query or "").strip()
+            options = pending_intent.clarify_options or []
+            if selected_text.isdigit():
+                idx = int(selected_text) - 1
+                if 0 <= idx < len(options):
+                    selected_text = options[idx]
+
+            merged_query = (
+                f"{pending_intent.rewritten_query or pending_intent.original_question}"
+                f"（用户确认口径：{selected_text}）"
+            )
+            relevant_defs = self.match_relevant_metrics(merged_query, scoped_metrics)
+            confirmed_spec = pending_intent.model_copy(
+                update={
+                    "rewritten_query": merged_query,
+                    "rag_query": pending_intent.rag_query or merged_query,
+                    "business_definitions": relevant_defs or pending_intent.business_definitions,
+                    "schema_candidates": schema_candidates or pending_intent.schema_candidates,
+                    "confirmed": True,
+                    "confirmation_source": "user_confirmed",
+                    "clarify_options": [],
+                }
+            )
+            return IntentResolutionResult(
+                action="CONFIRMED",
+                decision=IntentDecision(
+                    route=IntentRoute.QUERY_C1_CLEAR,
+                    rewritten_query=confirmed_spec.rewritten_query,
+                    rag_query=confirmed_spec.rag_query,
+                    reason_code="pending_intent_confirmed",
+                ),
+                intent_spec=confirmed_spec,
+                used_fallback=False,
+            )
+
+        # 2. 常规 L1 + L2 意图路由与要素提取
+        decision, used_fallback = await self.router.route(
+            user_query=user_query,
+            history=history,
+            domain_summary=domain_summary,
+            active_result=active_result,
+        )
+
+        if decision.route in (
+            IntentRoute.TERMINATE_A1_CHAT_OOD,
+            IntentRoute.TERMINATE_A2_UNSUPPORTED,
+        ):
+            return IntentResolutionResult(
+                action="TERMINAL",
+                decision=decision,
+                intent_spec=None,
+                used_fallback=used_fallback,
+            )
+
+        if decision.route == IntentRoute.REPROCESS_B:
+            admitted, _reason = self.router.check_branch_b_admission(decision, active_result)
+            if admitted and active_result is not None:
+                return IntentResolutionResult(
+                    action="REPROCESS",
+                    decision=decision,
+                    intent_spec=None,
+                    used_fallback=used_fallback,
+                )
+            # 分支 B 准入不通过，自动回退为新查询
+            decision.route = IntentRoute.QUERY_C1_CLEAR
+
+        effective_query = decision.rewritten_query or user_query
+        rag_query = (decision.rag_query or "").strip()
+        relevant_defs = self.match_relevant_metrics(
+            f"{effective_query} {rag_query}", scoped_metrics
+        )
+        candidates = list(schema_candidates or [])
+
+        if decision.route == IntentRoute.TERMINATE_A3_HARD_CLARIFY:
+            pending_spec = IntentSpec(
+                original_question=user_query,
+                rewritten_query=effective_query,
+                rag_query=rag_query,
+                task_mode=decision.task_mode,
+                metrics=decision.metrics,
+                dimensions=decision.dimensions,
+                filters=decision.filters,
+                time_range=decision.time_range,
+                business_definitions=relevant_defs,
+                schema_candidates=candidates,
+                confirmed=False,
+                confirmation_source="pending",
+                clarify_options=decision.clarify_options or ["请补充具体统计指标或时间范围"],
+                reason_code=decision.reason_code or "a3_hard_clarify",
+            )
+            return IntentResolutionResult(
+                action="NEED_CONFIRM",
+                decision=decision,
+                intent_spec=pending_spec,
+                used_fallback=used_fallback,
+            )
+
+        confirmation_source: Literal["auto_clear", "auto_default_scope", "fallback"] = (
+            "fallback"
+            if used_fallback
+            else (
+                "auto_default_scope"
+                if decision.route == IntentRoute.QUERY_C2_SOFT_AMBIGUOUS
+                else "auto_clear"
+            )
+        )
+        confirmed_spec = IntentSpec(
+            original_question=user_query,
+            rewritten_query=effective_query,
+            rag_query=rag_query,
+            task_mode=decision.task_mode,
+            metrics=decision.metrics,
+            dimensions=decision.dimensions,
+            filters=decision.filters,
+            time_range=decision.time_range,
+            business_definitions=relevant_defs,
+            schema_candidates=candidates,
+            confirmed=True,
+            confirmation_source=confirmation_source,
+            assumed_scope=decision.assumed_scope if decision.route == IntentRoute.QUERY_C2_SOFT_AMBIGUOUS else "",
+            reason_code=decision.reason_code,
+        )
+        return IntentResolutionResult(
+            action="CONFIRMED",
+            decision=decision,
+            intent_spec=confirmed_spec,
+            used_fallback=used_fallback,
+        )

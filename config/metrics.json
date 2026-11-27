@@ -1,0 +1,48 @@
+{
+  "sales_domain": [
+    {
+      "name": "销售额",
+      "aliases": ["销售总额", "营收", "消费金额", "营业额", "流水"],
+      "formula": "SUM(Invoice.Total)",
+      "tables": ["Invoice"],
+      "description": "订单发票实付总额"
+    },
+    {
+      "name": "订单数",
+      "aliases": ["发票数", "成交笔数", "订单量"],
+      "formula": "COUNT(DISTINCT Invoice.InvoiceId)",
+      "tables": ["Invoice"],
+      "description": "有效订单发票数量"
+    },
+    {
+      "name": "销量",
+      "aliases": ["销售数量", "购买件数", "售出数量"],
+      "formula": "SUM(InvoiceLine.Quantity)",
+      "tables": ["InvoiceLine"],
+      "description": "订单明细中的商品数量总和"
+    },
+    {
+      "name": "客单价",
+      "aliases": ["平均订单金额", "均单价"],
+      "formula": "SUM(Invoice.Total) / NULLIF(COUNT(DISTINCT Invoice.InvoiceId), 0)",
+      "tables": ["Invoice"],
+      "description": "平均每笔订单金额"
+    }
+  ],
+  "catalog_domain": [
+    {
+      "name": "曲目数",
+      "aliases": ["歌曲数", "单曲数量"],
+      "formula": "COUNT(DISTINCT Track.TrackId)",
+      "tables": ["Track"],
+      "description": "曲库中曲目总数量"
+    },
+    {
+      "name": "专辑数",
+      "aliases": ["唱片数量"],
+      "formula": "COUNT(DISTINCT Album.AlbumId)",
+      "tables": ["Album"],
+      "description": "曲库中专辑总数量"
+    }
+  ]
+}

@@ -184,6 +184,38 @@ class SessionStore:
             logger.error(f"异步读取结果元数据失败 [{session_id}]: {e}")
             return None
 
+    def _pending_intent_key(self, session_id: str) -> str:
+        return f"session_pending_intent:{session_id}"
+
+    async def aset_pending_intent(self, session_id: str, intent_data: dict) -> None:
+        """异步缓存当前会话待用户确认的 IntentSpec 快照（Human-in-the-Loop 挂起态）。"""
+        try:
+            await self._get_async_client().setex(
+                self._pending_intent_key(session_id),
+                self.ttl,
+                json.dumps(intent_data, ensure_ascii=False),
+            )
+        except Exception as e:
+            logger.error(f"异步保存待确认意图失败 [{session_id}]: {e}")
+
+    async def aget_pending_intent(self, session_id: str) -> dict | None:
+        """异步读取当前会话待确认的 IntentSpec 快照。"""
+        try:
+            data = await self._get_async_client().get(self._pending_intent_key(session_id))
+            if data:
+                return json.loads(data)
+            return None
+        except Exception as e:
+            logger.error(f"异步读取待确认意图失败 [{session_id}]: {e}")
+            return None
+
+    async def aclear_pending_intent(self, session_id: str) -> None:
+        """异步清除当前会话的待确认意图快照。"""
+        try:
+            await self._get_async_client().delete(self._pending_intent_key(session_id))
+        except Exception as e:
+            logger.error(f"异步清除待确认意图失败 [{session_id}]: {e}")
+
     async def asave_history(self, session_id: str, messages: list[dict]) -> None:
         """异步保存压缩后的会话历史到 Redis（带 TTL）。"""
         try:

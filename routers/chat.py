@@ -16,8 +16,10 @@ from security.auth import get_current_user
 from security.context import (
     ActiveResultMeta,
     bind_incoming_active_result,
+    bind_incoming_pending_intent,
     bind_user_context,
     build_user_context_from_user,
+    get_pending_intent_action,
     get_recorded_active_result,
 )
 from services.session_service import (
@@ -61,6 +63,7 @@ async def chat_endpoint(
 
     history = None
     active_result = None
+    pending_intent = None
     try:
         if request.session_id:
             history = await aload_session_history_for_user(session_id, current_user.id)
@@ -68,6 +71,7 @@ async def chat_endpoint(
                 logger.info(f"加载会话历史 [{session_id}]，共 {len(history)} 条消息")
             raw_meta = await session_store.aget_result_meta(session_id)
             active_result = ActiveResultMeta.from_dict(raw_meta)
+            pending_intent = await session_store.aget_pending_intent(session_id)
     except Exception:
         await session_store.arelease_session_lock(session_id, lock_token)
         raise
@@ -75,7 +79,11 @@ async def chat_endpoint(
     user_ctx = build_user_context_from_user(current_user)
 
     async def stream_generator():
-        with bind_user_context(user_ctx), bind_incoming_active_result(active_result):
+        with (
+            bind_user_context(user_ctx),
+            bind_incoming_active_result(active_result),
+            bind_incoming_pending_intent(pending_intent),
+        ):
             try:
                 yield f'data: {{"event": "session", "data": "{session_id}"}}\n\n'
 
@@ -123,6 +131,13 @@ async def chat_endpoint(
                     await session_store.aset_result_meta(
                         session_id, new_result_meta.to_dict()
                     )
+                pending_action = get_pending_intent_action()
+                if pending_action is not None:
+                    act, payload = pending_action
+                    if act == "set" and payload is not None:
+                        await session_store.aset_pending_intent(session_id, payload)
+                    elif act == "clear":
+                        await session_store.aclear_pending_intent(session_id)
 
                 yield 'data: {"event": "done"}\n\n'
             finally:

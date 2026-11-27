@@ -1,12 +1,15 @@
-"""Text-to-SQL Agent 门面模块
+"""Text-to-SQL Agent 门面与 Outer Workflow 状态机编排模块
 
-组装 ContextBuilder、ToolRegistry 与 AgentRuntime，
-对外提供统一的流式与同步交互接口。
+外层采用显式 State Machine（WorkflowNode）+ Routing + Parallelization 骨架：
+- Loop 1（IntentResolutionLoop）：结合 RBAC 过滤后的 Schema RAG 与指标字典消除歧义，产出冻结 IntentSpec；
+- Human-in-the-Loop（WAIT_USER_CONFIRM）：必要时持久化 pending_intent 挂起并等待用户选择；
+- Loop 2（QueryExecutionLoop）：消费只读 IntentSpec，执行有界状态循环与 7 类错误定向诊断恢复。
 """
 
 import asyncio
-import json
+from dataclasses import dataclass, field
 from functools import lru_cache
+import json
 from typing import AsyncGenerator, Optional
 
 import anyio
@@ -15,17 +18,27 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from agent.context_builder import ContextBuilder
-from agent.intent_router import IntentDecision, IntentRoute, IntentRouter
+from agent.contracts import ExecutionOutcome, IntentSpec, WorkflowNode
+from agent.execution_loop import QueryExecutionLoop
+from agent.intent_router import (
+    IntentDecision,
+    IntentResolutionLoop,
+    IntentResolutionResult,
+    IntentRoute,
+    IntentRouter,
+)
 from agent.runtime import AgentRuntime
-from agent.state import AgentState
 from agent.tool_registry import ToolRegistry
 from agent.tools import execute_sql_tool, get_schema_tool, list_tables_tool
 from config.settings import get_settings
 from rag.retriever import get_retriever
 from security.context import (
     ActiveResultMeta,
+    clear_pending_intent,
     get_incoming_active_result,
+    get_incoming_pending_intent,
     record_active_result,
+    record_pending_intent,
 )
 from security.permissions import get_current_policy
 
@@ -83,8 +96,26 @@ def build_default_tool_registry() -> ToolRegistry:
     return registry
 
 
+@dataclass
+class WorkflowContext:
+    """Outer Workflow 状态机运行上下文"""
+
+    user_query: str
+    history: Optional[list[dict]] = None
+    active_result: Optional[ActiveResultMeta] = None
+    pending_intent: Optional[IntentSpec] = None
+    node: WorkflowNode = WorkflowNode.INIT_AND_FAST_GATE
+    domain_summary: dict[str, list[str]] = field(default_factory=lambda: {"business": []})
+    allowed_tables: Optional[frozenset[str]] = None
+    prewarm_tables: list[str] = field(default_factory=list)
+    resolution: Optional[IntentResolutionResult] = None
+    intent_spec: Optional[IntentSpec] = None
+    execution_outcome: Optional[ExecutionOutcome] = None
+    terminal_decision: Optional[IntentDecision] = None
+
+
 class TextToSQLAgent:
-    """Text-to-SQL ReAct Agent 门面类"""
+    """Text-to-SQL Outer Workflow 状态机门面类"""
 
     def __init__(self) -> None:
         self.settings = get_settings()
@@ -100,10 +131,15 @@ class TextToSQLAgent:
             model=self.settings.effective_intent_model,
             timeout_seconds=self.settings.intent_timeout_seconds,
         )
+        self.intent_loop = IntentResolutionLoop(router=self.intent_router)
         self.runtime = AgentRuntime(
             client=self.client,
             model=self.model,
             tool_registry=self.tool_registry,
+        )
+        self.execution_loop = QueryExecutionLoop(
+            runtime=self.runtime,
+            context_builder=self.context_builder,
         )
 
     @property
@@ -114,6 +150,21 @@ class TextToSQLAgent:
     def _construct_system_prompt(self) -> str:
         """兼容外部调用的系统提示词构建方法。"""
         return self.context_builder.construct_system_prompt()
+
+    async def _retrieve_schemas_safe(
+        self,
+        query: str,
+        allowed_tables: Optional[frozenset[str]],
+    ) -> list[str]:
+        try:
+            return await anyio.to_thread.run_sync(
+                lambda: get_retriever().retrieve_related_schemas(
+                    query, n_results=5, allowed_tables=allowed_tables
+                )
+            )
+        except Exception as e:
+            logger.debug(f"Schema RAG 检索跳过: {e}")
+            return []
 
     async def _stream_branch_b_reprocess(
         self,
@@ -169,68 +220,150 @@ class TextToSQLAgent:
         history: Optional[list[dict]] = None,
         active_result: Optional[ActiveResultMeta] = None,
     ) -> AsyncGenerator[str, None]:
-        """Agent 流式主入口：意图门控三分支分流 + ReAct 驱动执行。"""
+        """Outer Workflow 状态机流式主入口：控制 Loop 1、挂起确认与 Loop 2 调度。"""
         logger.info(f"用户查询 (Stream): {user_query}")
         record_active_result(None)
         if active_result is None:
             active_result = get_incoming_active_result()
 
-        effective_query = user_query
-        rag_query = ""
-        prewarm_tables: list[str] = []
-        assumed_scope = ""
+        pending_spec: Optional[IntentSpec] = None
+        raw_pending = get_incoming_pending_intent()
+        if raw_pending:
+            try:
+                pending_spec = IntentSpec.model_validate(raw_pending)
+            except Exception:
+                pending_spec = None
 
-        if self.settings.enable_intent_router:
-            yield json.dumps({"event": "thought", "data": "正在理解问题..."}, ensure_ascii=False)
-            policy = get_current_policy()
-            domain_summary = (
-                policy.get_domain_summary()
-                if policy is not None
-                else {"business": []}
-            )
-            allowed_tables = policy.allowed_tables if policy is not None else None
+        policy = get_current_policy()
+        domain_summary = (
+            policy.get_domain_summary() if policy is not None else {"business": []}
+        )
+        allowed_tables = policy.allowed_tables if policy is not None else None
 
-            is_first_turn = not history
-            should_prewarm = (
-                is_first_turn and self.intent_router.classify_l1(user_query) is None
-            )
+        intent_loop = getattr(self, "intent_loop", None) or IntentResolutionLoop(
+            router=self.intent_router
+        )
+        execution_loop = getattr(self, "execution_loop", None) or QueryExecutionLoop(
+            runtime=self.runtime,
+            context_builder=self.context_builder,
+        )
 
-            if should_prewarm:
-                async def _prewarm() -> list[str]:
-                    try:
-                        return await anyio.to_thread.run_sync(
-                            lambda: get_retriever().retrieve_related_schemas(
-                                user_query, n_results=5, allowed_tables=allowed_tables
-                            )
+        ctx = WorkflowContext(
+            user_query=user_query,
+            history=history,
+            active_result=active_result,
+            pending_intent=pending_spec,
+            domain_summary=domain_summary,
+            allowed_tables=allowed_tables,
+        )
+
+        while ctx.node != WorkflowNode.END:
+            if ctx.node == WorkflowNode.INIT_AND_FAST_GATE:
+                if not self.settings.enable_intent_router:
+                    ctx.intent_spec = IntentSpec(
+                        original_question=ctx.user_query,
+                        rewritten_query=ctx.user_query,
+                        rag_query=ctx.user_query,
+                        confirmed=True,
+                        confirmation_source="auto_clear",
+                    )
+                    ctx.node = WorkflowNode.EXECUTION_LOOP
+                    continue
+
+                if ctx.pending_intent is None:
+                    l1 = self.intent_router.classify_l1(ctx.user_query)
+                    if l1 is not None:
+                        ctx.terminal_decision = l1
+                        ctx.node = WorkflowNode.TERMINAL_OUT
+                        continue
+
+                ctx.node = WorkflowNode.PREWARM_AND_ROUTE
+                continue
+
+            if ctx.node == WorkflowNode.PREWARM_AND_ROUTE:
+                yield json.dumps({"event": "thought", "data": "正在理解问题..."}, ensure_ascii=False)
+                should_prewarm = not ctx.history and ctx.pending_intent is None
+                if should_prewarm:
+                    ctx.resolution, ctx.prewarm_tables = await asyncio.gather(
+                        intent_loop.resolve(
+                            user_query=ctx.user_query,
+                            history=ctx.history,
+                            domain_summary=ctx.domain_summary,
+                            allowed_tables=ctx.allowed_tables,
+                            active_result=ctx.active_result,
+                            pending_intent=ctx.pending_intent,
+                        ),
+                        self._retrieve_schemas_safe(ctx.user_query, ctx.allowed_tables),
+                    )
+                else:
+                    ctx.resolution = await intent_loop.resolve(
+                        user_query=ctx.user_query,
+                        history=ctx.history,
+                        domain_summary=ctx.domain_summary,
+                        allowed_tables=ctx.allowed_tables,
+                        active_result=ctx.active_result,
+                        pending_intent=ctx.pending_intent,
+                    )
+                ctx.node = WorkflowNode.INTENT_LOOP
+                continue
+
+            if ctx.node == WorkflowNode.INTENT_LOOP:
+                res = ctx.resolution
+                assert res is not None
+                if ctx.pending_intent is not None:
+                    clear_pending_intent()
+
+                if res.action == "TERMINAL":
+                    ctx.terminal_decision = res.decision
+                    ctx.node = WorkflowNode.TERMINAL_OUT
+                elif res.action == "REPROCESS":
+                    ctx.node = WorkflowNode.REPROCESS_OUT
+                elif res.action == "NEED_CONFIRM" and res.intent_spec is not None:
+                    if not res.intent_spec.schema_candidates:
+                        rag_q = res.intent_spec.rag_query or ctx.user_query
+                        candidates = ctx.prewarm_tables or await self._retrieve_schemas_safe(
+                            rag_q, ctx.allowed_tables
                         )
-                    except Exception as e:
-                        logger.debug(f"首轮并行预热检索跳过: {e}")
-                        return []
+                        res.intent_spec = res.intent_spec.model_copy(
+                            update={"schema_candidates": candidates}
+                        )
+                    ctx.intent_spec = res.intent_spec
+                    ctx.node = WorkflowNode.WAIT_USER_CONFIRM
+                else:
+                    assert res.intent_spec is not None
+                    rag_q = (res.intent_spec.rag_query or "").strip()
+                    candidates = list(ctx.prewarm_tables)
+                    if rag_q and (rag_q != ctx.user_query.strip() or not candidates):
+                        refreshed = await self._retrieve_schemas_safe(rag_q, ctx.allowed_tables)
+                        if refreshed:
+                            candidates = refreshed
+                    ctx.intent_spec = res.intent_spec.model_copy(
+                        update={"schema_candidates": candidates}
+                    )
+                    ctx.node = WorkflowNode.EXECUTION_LOOP
+                continue
 
-                (decision, _used_fallback), prewarm_tables = await asyncio.gather(
-                    self.intent_router.route(
-                        user_query=user_query,
-                        history=history,
-                        domain_summary=domain_summary,
-                        active_result=active_result,
+            if ctx.node == WorkflowNode.WAIT_USER_CONFIRM:
+                spec = ctx.intent_spec
+                assert spec is not None
+                record_pending_intent(spec.model_dump())
+                confirm_payload = {
+                    "question": spec.rewritten_query or spec.original_question,
+                    "options": spec.clarify_options,
+                    "schema_candidates": spec.schema_candidates,
+                    "business_definitions": spec.business_definitions,
+                }
+                yield json.dumps(
+                    {"event": "intent_confirm", "data": confirm_payload},
+                    ensure_ascii=False,
+                )
+                reply = self.intent_router.render_terminal_reply(
+                    IntentDecision(
+                        route=IntentRoute.TERMINATE_A3_HARD_CLARIFY,
+                        clarify_options=spec.clarify_options,
                     ),
-                    _prewarm(),
+                    ctx.domain_summary,
                 )
-            else:
-                decision, _used_fallback = await self.intent_router.route(
-                    user_query=user_query,
-                    history=history,
-                    domain_summary=domain_summary,
-                    active_result=active_result,
-                )
-
-            # 分支 A：轻量终结态（A1 闲聊/OOD、A2 跨业务域不支持、A3 硬歧义反问）
-            if decision.route in (
-                IntentRoute.TERMINATE_A1_CHAT_OOD,
-                IntentRoute.TERMINATE_A2_UNSUPPORTED,
-                IntentRoute.TERMINATE_A3_HARD_CLARIFY,
-            ):
-                reply = self.intent_router.render_terminal_reply(decision, domain_summary)
                 yield json.dumps({"event": "content", "data": reply}, ensure_ascii=False)
                 yield json.dumps(
                     {
@@ -239,75 +372,86 @@ class TextToSQLAgent:
                     },
                     ensure_ascii=False,
                 )
-                final_msgs = list(history or []) + [
-                    {"role": "user", "content": user_query},
+                final_msgs = list(ctx.history or []) + [
+                    {"role": "user", "content": ctx.user_query},
                     {"role": "assistant", "content": reply},
                 ]
                 yield json.dumps({"event": "final_messages", "data": final_msgs}, ensure_ascii=False)
-                return
+                ctx.node = WorkflowNode.END
+                continue
 
-            # 分支 B：基于上轮结果再加工（未通过全量/字段准入则自动回退分支 C）
-            if decision.route == IntentRoute.REPROCESS_B:
-                admitted, reason = self.intent_router.check_branch_b_admission(
-                    decision, active_result
+            if ctx.node == WorkflowNode.TERMINAL_OUT:
+                decision = ctx.terminal_decision or IntentDecision(
+                    route=IntentRoute.TERMINATE_A1_CHAT_OOD
                 )
-                if admitted and active_result is not None:
-                    async for ev in self._stream_branch_b_reprocess(
-                        decision=decision,
-                        active_result=active_result,
-                        history=history,
-                        raw_user_query=user_query,
-                    ):
-                        yield ev
-                    return
-                logger.info(f"分支 B 准入未通过 ({reason})，自动回退分支 C 重新查数")
+                reply = self.intent_router.render_terminal_reply(decision, ctx.domain_summary)
+                yield json.dumps({"event": "content", "data": reply}, ensure_ascii=False)
+                yield json.dumps(
+                    {
+                        "event": "message_append",
+                        "data": {"role": "assistant", "content": reply},
+                    },
+                    ensure_ascii=False,
+                )
+                final_msgs = list(ctx.history or []) + [
+                    {"role": "user", "content": ctx.user_query},
+                    {"role": "assistant", "content": reply},
+                ]
+                yield json.dumps({"event": "final_messages", "data": final_msgs}, ensure_ascii=False)
+                ctx.node = WorkflowNode.END
+                continue
 
-            # 分支 C：ReAct 安全查数
-            effective_query = decision.rewritten_query or user_query
-            rag_query = (decision.rag_query or "").strip()
-            if decision.route == IntentRoute.QUERY_C2_SOFT_AMBIGUOUS and decision.assumed_scope:
-                assumed_scope = decision.assumed_scope
+            if ctx.node == WorkflowNode.REPROCESS_OUT:
+                assert ctx.resolution is not None and ctx.active_result is not None
+                async for ev in self._stream_branch_b_reprocess(
+                    decision=ctx.resolution.decision,
+                    active_result=ctx.active_result,
+                    history=ctx.history,
+                    raw_user_query=ctx.user_query,
+                ):
+                    yield ev
+                ctx.node = WorkflowNode.END
+                continue
 
-            # 若 L2 将口语改写为规范检索词且与原句不同（或此前未预热），用 rag_query 精准刷新候选表
-            if rag_query and (rag_query != user_query.strip() or not prewarm_tables):
-                try:
-                    refreshed = await anyio.to_thread.run_sync(
-                        lambda: get_retriever().retrieve_related_schemas(
-                            rag_query, n_results=5, allowed_tables=allowed_tables
-                        )
-                    )
-                    if refreshed:
-                        prewarm_tables = refreshed
-                except Exception as e:
-                    logger.debug(f"使用 rag_query 刷新候选表跳过: {e}")
+            if ctx.node == WorkflowNode.EXECUTION_LOOP:
+                assert ctx.intent_spec is not None
+                assumed_scope = ctx.intent_spec.assumed_scope
 
-        runtime_query = effective_query
-        if prewarm_tables:
-            runtime_query += f"\n[系统提示：候选相关表参考: {', '.join(prewarm_tables)}]"
-        if rag_query:
-            runtime_query += f"\n[系统提示：如需再次调用 list_tables_tool，建议优先使用标准检索词: {rag_query}]"
-        if assumed_scope:
-            runtime_query += f"\n[系统提示：按默认业务口径处理: {assumed_scope}]"
+                def _capture_outcome(outcome: ExecutionOutcome) -> None:
+                    ctx.execution_outcome = outcome
 
-        messages = self.context_builder.build_messages(runtime_query, history=history)
-        state = AgentState(messages=messages)
-        async for raw_event in self.runtime.stream_run(messages, state=state):
-            if assumed_scope:
-                try:
-                    ev = json.loads(raw_event)
-                    if ev.get("event") == "final_messages" and isinstance(ev.get("data"), list):
-                        scope_note = f"\n\n> **口径说明**：{assumed_scope}"
-                        yield json.dumps({"event": "content", "data": scope_note}, ensure_ascii=False)
-                        data_list = ev["data"]
-                        for m in reversed(data_list):
-                            if isinstance(m, dict) and m.get("role") == "assistant" and m.get("content"):
-                                m["content"] = f"{m['content']}{scope_note}"
-                                break
-                        yield json.dumps(ev, ensure_ascii=False)
-                        continue
-                except Exception:
-                    pass
-            yield raw_event
+                async for raw_event in execution_loop.stream_execute(
+                    intent=ctx.intent_spec,
+                    history=ctx.history,
+                    on_outcome=_capture_outcome,
+                ):
+                    if assumed_scope:
+                        try:
+                            ev = json.loads(raw_event)
+                            if ev.get("event") == "final_messages" and isinstance(
+                                ev.get("data"), list
+                            ):
+                                scope_note = f"\n\n> **口径说明**：{assumed_scope}"
+                                yield json.dumps(
+                                    {"event": "content", "data": scope_note},
+                                    ensure_ascii=False,
+                                )
+                                data_list = ev["data"]
+                                for m in reversed(data_list):
+                                    if (
+                                        isinstance(m, dict)
+                                        and m.get("role") == "assistant"
+                                        and m.get("content")
+                                    ):
+                                        m["content"] = f"{m['content']}{scope_note}"
+                                        break
+                                yield json.dumps(ev, ensure_ascii=False)
+                                continue
+                        except Exception:
+                            pass
+                    yield raw_event
+                ctx.node = WorkflowNode.END
+                continue
 
     def run(
         self,
