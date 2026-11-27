@@ -5,12 +5,22 @@
 
 import asyncio
 import json
-from weakref import WeakKeyDictionary
+import threading
+import uuid
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import redis
 import redis.asyncio as aioredis
 from config.settings import get_settings
 from loguru import logger
+
+_RELEASE_LOCK_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+else
+    return 0
+end
+"""
 
 
 class SessionStore:
@@ -26,6 +36,8 @@ class SessionStore:
         self._async_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, aioredis.Redis] = (
             WeakKeyDictionary()
         )
+        self._fallback_locks_guard = threading.Lock()
+        self._fallback_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self.ttl = settings.session_ttl
         self.max_rounds = settings.max_history_rounds
 
@@ -166,6 +178,67 @@ class SessionStore:
             await self._get_async_client().delete(self._key(session_id))
         except Exception as e:
             logger.error(f"异步删除会话失败 [{session_id}]: {e}")
+
+    def _lock_key(self, session_id: str) -> str:
+        return f"session_lock:{session_id}"
+
+    def _get_fallback_lock(self, session_id: str) -> threading.Lock:
+        with self._fallback_locks_guard:
+            lock = self._fallback_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._fallback_locks[session_id] = lock
+            return lock
+
+    async def aacquire_session_lock(
+        self,
+        session_id: str,
+        ttl_seconds: int = 60,
+    ) -> str | None:
+        """
+        非阻塞尝试获取会话级 Redis 分布式锁（SET NX EX）。
+        成功返回锁 token，已被占用返回 None；Redis 不可用时降级到本地非阻塞锁。
+        """
+        token = uuid.uuid4().hex
+        try:
+            acquired = await self._get_async_client().set(
+                self._lock_key(session_id),
+                token,
+                nx=True,
+                ex=ttl_seconds,
+            )
+            return token if acquired else None
+        except Exception as e:
+            logger.warning(f"Redis 分布式锁获取异常，降级本地非阻塞锁 [{session_id}]: {e}")
+            lock = self._get_fallback_lock(session_id)
+            if lock.acquire(blocking=False):
+                return f"local:{id(lock)}"
+            return None
+
+    async def arelease_session_lock(self, session_id: str, token: str) -> bool:
+        """通过 Lua 脚本原子校验 token 后释放 Redis 分布式锁。"""
+        if not token:
+            return False
+        if token.startswith("local:"):
+            lock = self._fallback_locks.get(session_id)
+            if lock is not None and lock.locked():
+                try:
+                    lock.release()
+                    return True
+                except RuntimeError:
+                    return False
+            return False
+        try:
+            released = await self._get_async_client().eval(
+                _RELEASE_LOCK_LUA,
+                1,
+                self._lock_key(session_id),
+                token,
+            )
+            return bool(released)
+        except Exception as e:
+            logger.warning(f"释放 Redis 分布式锁失败 [{session_id}]: {e}")
+            return False
 
 
 # 模块级单例

@@ -297,3 +297,109 @@ def test_chat_realtime_jsonl_append_survives_mid_stream_error(
     assert [m["role"] for m in logged] == ["user", "assistant", "tool"]
     assert logged[1]["tool_calls"][0]["id"] == "call_1"
     assert logged[2]["name"] == "list_tables_tool"
+
+
+def test_redis_distributed_lock_mutex_and_lua_owner_check() -> None:
+    """验证 Redis 分布式锁非阻塞互斥及 Lua token 原子释放校验。"""
+    run_id = new_run_id()
+    session_id = make_test_session_id(run_id, "lk")
+
+    async def _run() -> None:
+        try:
+            tok1 = await session_store.aacquire_session_lock(session_id, ttl_seconds=10)
+            assert tok1 is not None
+
+            # 同会话未释放前再次抢锁必须返回 None
+            tok2 = await session_store.aacquire_session_lock(session_id, ttl_seconds=10)
+            assert tok2 is None
+
+            # 错误 token 不得误删他人锁
+            assert await session_store.arelease_session_lock(session_id, "wrong-token") is False
+            assert await session_store.aacquire_session_lock(session_id, ttl_seconds=10) is None
+
+            # 正确 token 释放后可重新获取
+            assert await session_store.arelease_session_lock(session_id, tok1) is True
+            tok3 = await session_store.aacquire_session_lock(session_id, ttl_seconds=10)
+            assert tok3 is not None
+            assert await session_store.arelease_session_lock(session_id, tok3) is True
+        finally:
+            await session_store.aclose()
+
+    asyncio.run(_run())
+
+
+def test_chat_rejects_concurrent_request_when_session_locked(
+    autotest_tracker: dict[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证上一条请求未处理完成时，同 session_id 再次发送 /api/chat 直接返回 409；完成后可继续发送。"""
+    import json
+    import httpx
+    import routers.chat as chat_router
+
+    run_id = new_run_id()
+    username = make_test_username(run_id, "lkc")
+    session_id = make_test_session_id(run_id, "lkc1")
+    autotest_tracker["usernames"].append(username)
+    autotest_tracker["session_ids"].append(session_id)
+
+    client = TestClient(app)
+    assert client.post("/api/v1/auth/register", json={"username": username, "password": "TestPass123!"}).status_code == 201
+    token = client.post("/api/v1/auth/login", json={"username": username, "password": "TestPass123!"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    started_event = asyncio.Event()
+    release_event = asyncio.Event()
+
+    async def _controlled_stream_run(user_query: str, history=None):
+        started_event.set()
+        await release_event.wait()
+        yield json.dumps({"event": "content", "data": "done"}, ensure_ascii=False)
+        yield json.dumps(
+            {
+                "event": "final_messages",
+                "data": [{"role": "user", "content": user_query}, {"role": "assistant", "content": "done"}],
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(chat_router.agent, "stream_run", _controlled_stream_run)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                req1_task = asyncio.create_task(
+                    ac.post(
+                        "/api/chat",
+                        headers=headers,
+                        json={"message": make_test_title("第一条"), "session_id": session_id},
+                    )
+                )
+                await asyncio.wait_for(started_event.wait(), timeout=2.0)
+
+                # 第一条仍在流式处理中，第二条同 session_id 必须直接被拦截返回 409
+                resp2 = await ac.post(
+                    "/api/chat",
+                    headers=headers,
+                    json={"message": make_test_title("连发第二条"), "session_id": session_id},
+                )
+                assert resp2.status_code == 409
+                assert "尚未处理完成" in resp2.json()["detail"]
+
+                # 放行第一条结束并释放锁
+                release_event.set()
+                resp1 = await req1_task
+                assert resp1.status_code == 200
+
+                # 第一条完成后，第三条应正常通过
+                resp3 = await ac.post(
+                    "/api/chat",
+                    headers=headers,
+                    json={"message": make_test_title("完成后第三条"), "session_id": session_id},
+                )
+                assert resp3.status_code == 200
+        finally:
+            await session_store.aclose()
+
+    asyncio.run(_run())

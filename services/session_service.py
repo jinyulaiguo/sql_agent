@@ -5,6 +5,7 @@
 
 import threading
 from datetime import datetime
+from weakref import WeakValueDictionary
 
 import anyio
 from loguru import logger
@@ -21,14 +22,16 @@ class SessionOwnershipError(PermissionError):
 
 
 _session_locks_guard = threading.Lock()
-_session_locks: dict[str, threading.Lock] = {}
+_session_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
 
 
 def _get_session_lock(session_id: str) -> threading.Lock:
     with _session_locks_guard:
-        if session_id not in _session_locks:
-            _session_locks[session_id] = threading.Lock()
-        return _session_locks[session_id]
+        lock = _session_locks.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _session_locks[session_id] = lock
+        return lock
 
 
 def list_user_sessions(db: Session, user_id: int) -> list[dict]:
@@ -100,6 +103,11 @@ def _check_session_ownership_sync(session_id: str, user_id: int) -> bool:
         if session and session.user_id != user_id:
             raise SessionOwnershipError(f"用户 [{user_id}] 无权访问会话 [{session_id}]")
         return session is not None
+
+
+async def acheck_session_ownership(session_id: str, user_id: int) -> bool:
+    """异步校验会话归属权；存在且属于他人则抛 SessionOwnershipError。"""
+    return await anyio.to_thread.run_sync(_check_session_ownership_sync, session_id, user_id)
 
 
 def _load_disk_or_legacy_history_sync(session_id: str) -> list[dict]:

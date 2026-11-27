@@ -11,6 +11,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
+from weakref import WeakValueDictionary
 
 import anyio
 from loguru import logger
@@ -27,13 +28,15 @@ class MessageLogStore:
         resolved = base_dir if base_dir is not None else get_settings().sessions_dir
         self.base_dir = Path(resolved)
         self._locks_guard = threading.Lock()
-        self._session_locks: dict[str, threading.Lock] = {}
+        self._session_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
 
     def _get_lock(self, session_id: str) -> threading.Lock:
         with self._locks_guard:
-            if session_id not in self._session_locks:
-                self._session_locks[session_id] = threading.Lock()
-            return self._session_locks[session_id]
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[session_id] = lock
+            return lock
 
     def _path_for(self, session_id: str) -> Path:
         if not session_id or not _SAFE_SESSION_ID_RE.match(session_id) or ".." in session_id:
