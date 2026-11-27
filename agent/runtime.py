@@ -123,6 +123,10 @@ class AgentRuntime:
                     if not current_content:
                         assistant_message["content"] = None
                     run_state.messages.append(assistant_message)
+                    yield json.dumps(
+                        {"event": "message_append", "data": assistant_message},
+                        ensure_ascii=False,
+                    )
 
                     for tool_call in tool_calls:
                         function_name = tool_call["function"]["name"]
@@ -144,13 +148,16 @@ class AgentRuntime:
                         preview_res = f"{result[:200]}..." if len(result) > 200 else result
                         logger.info(f"✅ 工具 {function_name} 执行结果: {preview_res}")
 
-                        run_state.messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tool_call["id"],
-                                "name": function_name,
-                                "content": result,
-                            }
+                        tool_msg = {
+                            "role": "tool",
+                            "tool_call_id": tool_call["id"],
+                            "name": function_name,
+                            "content": result,
+                        }
+                        run_state.messages.append(tool_msg)
+                        yield json.dumps(
+                            {"event": "message_append", "data": tool_msg},
+                            ensure_ascii=False,
                         )
 
                     if run_state.consecutive_errors >= 3:
@@ -179,6 +186,10 @@ class AgentRuntime:
                     continue
 
                 run_state.messages.append(assistant_message)
+                yield json.dumps(
+                    {"event": "message_append", "data": assistant_message},
+                    ensure_ascii=False,
+                )
                 logger.info("✨ Agent 完成推理过程。")
                 yield json.dumps(
                     {"event": "final_messages", "data": run_state.messages},

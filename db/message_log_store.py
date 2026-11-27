@@ -1,0 +1,153 @@
+"""磁盘 JSONL 会话消息追加存储模块
+
+将每个会话的完整交互消息（user / assistant / tool_calls / tool）
+以 Append-Only JSON Lines 格式追加写入本地磁盘文件。
+"""
+
+import fcntl
+import json
+import re
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Iterable
+
+import anyio
+from loguru import logger
+
+from config.settings import get_settings
+
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+class MessageLogStore:
+    """基于磁盘 JSONL 的会话消息追加存储"""
+
+    def __init__(self, base_dir: str | Path | None = None) -> None:
+        resolved = base_dir if base_dir is not None else get_settings().sessions_dir
+        self.base_dir = Path(resolved)
+        self._locks_guard = threading.Lock()
+        self._session_locks: dict[str, threading.Lock] = {}
+
+    def _get_lock(self, session_id: str) -> threading.Lock:
+        with self._locks_guard:
+            if session_id not in self._session_locks:
+                self._session_locks[session_id] = threading.Lock()
+            return self._session_locks[session_id]
+
+    def _path_for(self, session_id: str) -> Path:
+        if not session_id or not _SAFE_SESSION_ID_RE.match(session_id) or ".." in session_id:
+            raise ValueError(f"非法的 session_id: {session_id!r}")
+        return self.base_dir / f"{session_id}.jsonl"
+
+    @staticmethod
+    def _normalize_record(msg: dict) -> dict:
+        record = {
+            "role": msg.get("role", ""),
+            "content": msg.get("content") if msg.get("content") is not None else "",
+            "ts": msg.get("ts") or datetime.now().isoformat(timespec="seconds"),
+        }
+        if msg.get("tool_calls"):
+            record["tool_calls"] = msg["tool_calls"]
+        if msg.get("tool_call_id"):
+            record["tool_call_id"] = msg["tool_call_id"]
+        if msg.get("name"):
+            record["name"] = msg["name"]
+        return record
+
+    def append_messages(self, session_id: str, messages: Iterable[dict]) -> int:
+        """同步追加多条消息到指定会话的 .jsonl 文件末尾（跳过 system 提示词）。"""
+        rows = [
+            self._normalize_record(m)
+            for m in messages
+            if m.get("role") and m.get("role") != "system"
+        ]
+        if not rows:
+            return 0
+
+        path = self._path_for(session_id)
+        lock = self._get_lock(session_id)
+        with lock:
+            self.base_dir.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                try:
+                    for row in rows:
+                        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    f.flush()
+                finally:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        return len(rows)
+
+    def append_message(self, session_id: str, message: dict) -> int:
+        """同步追加单条消息。"""
+        return self.append_messages(session_id, [message])
+
+    async def aappend_messages(self, session_id: str, messages: Iterable[dict]) -> int:
+        """异步卸载到 AnyIO 线程池追加多条消息。"""
+        msg_list = list(messages)
+        return await anyio.to_thread.run_sync(self.append_messages, session_id, msg_list)
+
+    async def aappend_message(self, session_id: str, message: dict) -> int:
+        """异步卸载到 AnyIO 线程池追加单条消息。"""
+        return await anyio.to_thread.run_sync(self.append_message, session_id, message)
+
+    def read_messages(
+        self,
+        session_id: str,
+        roles: set[str] | None = None,
+    ) -> list[dict]:
+        """按时间顺序读取指定会话的磁盘消息；文件不存在时返回空列表。"""
+        path = self._path_for(session_id)
+        if not path.exists():
+            return []
+
+        results: list[dict] = []
+        lock = self._get_lock(session_id)
+        with lock:
+            with open(path, "r", encoding="utf-8") as f:
+                for line_no, raw_line in enumerate(f, start=1):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError as e:
+                        logger.warning(f"跳过损坏的会话日志行 [{session_id}:{line_no}]: {e}")
+                        continue
+                    if roles is not None and item.get("role") not in roles:
+                        continue
+                    results.append(item)
+        return results
+
+    async def aread_messages(
+        self,
+        session_id: str,
+        roles: set[str] | None = None,
+    ) -> list[dict]:
+        """异步卸载到 AnyIO 线程池读取磁盘消息。"""
+        return await anyio.to_thread.run_sync(self.read_messages, session_id, roles)
+
+    def exists(self, session_id: str) -> bool:
+        """判断会话日志文件是否存在。"""
+        try:
+            return self._path_for(session_id).exists()
+        except ValueError:
+            return False
+
+    def delete_session_log(self, session_id: str) -> bool:
+        """删除指定会话的磁盘日志文件。"""
+        try:
+            path = self._path_for(session_id)
+        except ValueError:
+            return False
+        lock = self._get_lock(session_id)
+        with lock:
+            if path.exists():
+                path.unlink()
+                return True
+        return False
+
+
+# 模块级单例
+message_log_store = MessageLogStore()

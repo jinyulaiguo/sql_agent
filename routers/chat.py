@@ -8,13 +8,15 @@ from fastapi.responses import StreamingResponse
 from loguru import logger
 
 from agent.base_agent import agent
+from db.message_log_store import message_log_store
 from db.models import User
 from schemas.api import ChatRequest
 from security.auth import get_current_user
 from services.session_service import (
     SessionOwnershipError,
+    aensure_session_metadata,
     aload_session_history_for_user,
-    apersist_session_messages,
+    aupdate_session_cache_and_touch,
 )
 
 router = APIRouter(tags=["chat"])
@@ -46,12 +48,27 @@ async def chat_endpoint(
     async def stream_generator():
         yield f'data: {{"event": "session", "data": "{session_id}"}}\n\n'
 
+        # 实时沉淀会话元数据与本轮用户输入，即使后续异常中断也不丢进度
+        try:
+            await aensure_session_metadata(session_id, current_user.id, request.message)
+            await message_log_store.aappend_message(
+                session_id, {"role": "user", "content": request.message}
+            )
+        except Exception as e:
+            logger.error(f"初始化会话元数据或追加用户消息失败 [{session_id}]: {e}")
+
         messages = None
         try:
             async for chunk_str in agent.stream_run(request.message, history=history):
                 try:
                     chunk_data = json.loads(chunk_str)
-                    if chunk_data.get("event") == "final_messages":
+                    event_name = chunk_data.get("event")
+                    if event_name == "message_append":
+                        msg_payload = chunk_data.get("data")
+                        if isinstance(msg_payload, dict):
+                            await message_log_store.aappend_message(session_id, msg_payload)
+                        continue
+                    if event_name == "final_messages":
                         messages = chunk_data.get("data")
                         continue
                 except Exception:
@@ -64,7 +81,7 @@ async def chat_endpoint(
             yield 'data: {"event": "error", "data": "系统内部错误"}\n\n'
 
         if messages:
-            await apersist_session_messages(
+            await aupdate_session_cache_and_touch(
                 session_id=session_id,
                 user_id=current_user.id,
                 first_message=request.message,

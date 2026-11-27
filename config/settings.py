@@ -33,6 +33,7 @@ class Settings(BaseSettings):
 
     # ChromaDB Configuration
     chroma_db_dir: str = "data/chromadb_store"
+    sessions_dir: str = "data/sessions"
 
     # Redis Configuration
     redis_url: str = "redis://localhost:6379/0"

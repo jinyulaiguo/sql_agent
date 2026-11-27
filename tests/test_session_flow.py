@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from api_server import app
 from db.engine import SessionLocal
+from db.message_log_store import message_log_store
 from db.models import ChatMessage, ChatSession, User
 from db.session_store import session_store
 from services.session_service import (
@@ -80,7 +81,8 @@ def test_user_and_session_persistence_with_cleanup(autotest_tracker: dict[str, l
 
     detail_resp = client.get(f"/api/v1/sessions/{session_id}", headers=headers)
     assert detail_resp.status_code == 200
-    assert len(detail_resp.json()["messages"]) == 3
+    assert len(detail_resp.json()["messages"]) == 2
+    assert message_log_store.exists(session_id)
 
 
 def test_autotest_tracker_leaves_zero_residue() -> None:
@@ -113,7 +115,8 @@ def test_autotest_tracker_leaves_zero_residue() -> None:
     stats = cleanup_specific_entities(session_ids=[session_id], usernames=[username])
     assert stats["mysql_users"] == 1
     assert stats["mysql_sessions"] == 1
-    assert stats["mysql_messages"] == 2
+    assert stats["jsonl_files"] == 1
+    assert not message_log_store.exists(session_id)
     assert session_store.client.get(f"session:{session_id}") is None
 
 
@@ -233,3 +236,64 @@ def test_slow_sync_db_does_not_block_event_loop(monkeypatch: pytest.MonkeyPatch)
 
     heartbeat_latency = asyncio.run(_run())
     assert heartbeat_latency < 0.15, f"事件循环疑似被同步 DB 阻塞，心跳耗时 {heartbeat_latency:.3f}s"
+
+
+def test_chat_realtime_jsonl_append_survives_mid_stream_error(
+    autotest_tracker: dict[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 /api/chat 实时增量追加 JSONL：即使中途流式异常中断，已产生轨迹与输入仍完整落盘。"""
+    import json
+    import routers.chat as chat_router
+
+    run_id = new_run_id()
+    username = make_test_username(run_id, "rt")
+    session_id = make_test_session_id(run_id, "rt1")
+    autotest_tracker["usernames"].append(username)
+    autotest_tracker["session_ids"].append(session_id)
+
+    client = TestClient(app)
+    assert client.post("/api/v1/auth/register", json={"username": username, "password": "TestPass123!"}).status_code == 201
+    token = client.post("/api/v1/auth/login", json={"username": username, "password": "TestPass123!"}).json()["access_token"]
+
+    async def _failing_stream_run(user_query: str, history=None):
+        yield json.dumps(
+            {
+                "event": "message_append",
+                "data": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "list_tables_tool", "arguments": "{}"}}],
+                },
+            },
+            ensure_ascii=False,
+        )
+        yield json.dumps(
+            {
+                "event": "message_append",
+                "data": {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "name": "list_tables_tool",
+                    "content": "['Album', 'Artist']",
+                },
+            },
+            ensure_ascii=False,
+        )
+        raise RuntimeError("模拟中途 LLM 流断开")
+
+    monkeypatch.setattr(chat_router.agent, "stream_run", _failing_stream_run)
+
+    resp = client.post(
+        "/api/chat",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"message": make_test_title("中途断开测试"), "session_id": session_id},
+    )
+    assert resp.status_code == 200
+    assert "系统内部错误" in resp.text
+
+    # 验证虽然流中途异常退出，用户输入与 tool_calls/tool 轨迹均已实时追加落盘
+    logged = message_log_store.read_messages(session_id)
+    assert [m["role"] for m in logged] == ["user", "assistant", "tool"]
+    assert logged[1]["tool_calls"][0]["id"] == "call_1"
+    assert logged[2]["name"] == "list_tables_tool"

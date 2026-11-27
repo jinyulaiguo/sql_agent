@@ -11,6 +11,7 @@ from loguru import logger
 from sqlalchemy import or_
 
 from db.engine import SessionLocal
+from db.message_log_store import message_log_store
 from db.models import ChatMessage, ChatSession, User
 from db.session_store import session_store
 
@@ -67,7 +68,13 @@ def cleanup_specific_entities(
     """精准清理单次测试记录的会话与测试用户（按外键顺序删除）。"""
     sids = [s for s in (session_ids or []) if s]
     unames = [u for u in (usernames or []) if u]
-    stats = {"mysql_messages": 0, "mysql_sessions": 0, "mysql_users": 0, "redis_keys": 0}
+    stats = {
+        "mysql_messages": 0,
+        "mysql_sessions": 0,
+        "mysql_users": 0,
+        "redis_keys": 0,
+        "jsonl_files": 0,
+    }
 
     if sids:
         for sid in sids:
@@ -75,6 +82,11 @@ def cleanup_specific_entities(
                 stats["redis_keys"] += int(session_store.client.delete(f"session:{sid}"))
             except Exception as e:
                 logger.warning(f"删除 Redis 会话缓存失败 [{sid}]: {e}")
+            try:
+                if message_log_store.delete_session_log(sid):
+                    stats["jsonl_files"] += 1
+            except Exception as e:
+                logger.warning(f"删除磁盘会话日志失败 [{sid}]: {e}")
 
     db = SessionLocal()
     try:
@@ -118,6 +130,14 @@ def cleanup_specific_entities(
     finally:
         db.close()
 
+    if message_log_store.base_dir.exists():
+        for path in message_log_store.base_dir.glob(f"{TEST_SESSION_PREFIX}*.jsonl"):
+            try:
+                path.unlink()
+                stats["jsonl_files"] += 1
+            except Exception as e:
+                logger.warning(f"兜底删除磁盘测试日志失败 [{path}]: {e}")
+
     return stats
 
 
@@ -126,7 +146,13 @@ def cleanup_autotest_data() -> dict[str, int]:
     兜底清扫所有带自动化测试标记的数据（MySQL + Redis）。
     用于测试启动前防残留清扫、异常中断恢复或 --cleanup-only 手动执行。
     """
-    stats = {"mysql_messages": 0, "mysql_sessions": 0, "mysql_users": 0, "redis_keys": 0}
+    stats = {
+        "mysql_messages": 0,
+        "mysql_sessions": 0,
+        "mysql_users": 0,
+        "redis_keys": 0,
+        "jsonl_files": 0,
+    }
     stats["redis_keys"] = cleanup_redis_keys()
 
     db = SessionLocal()
@@ -150,6 +176,9 @@ def cleanup_autotest_data() -> dict[str, int]:
         ]
 
         if test_session_ids:
+            for sid in test_session_ids:
+                if message_log_store.delete_session_log(sid):
+                    stats["jsonl_files"] += 1
             stats["mysql_messages"] = (
                 db.query(ChatMessage)
                 .filter(ChatMessage.session_id.in_(test_session_ids))
@@ -175,5 +204,13 @@ def cleanup_autotest_data() -> dict[str, int]:
         raise
     finally:
         db.close()
+
+    if message_log_store.base_dir.exists():
+        for path in message_log_store.base_dir.glob(f"{TEST_SESSION_PREFIX}*.jsonl"):
+            try:
+                path.unlink()
+                stats["jsonl_files"] += 1
+            except Exception as e:
+                logger.warning(f"兜底删除磁盘测试日志失败 [{path}]: {e}")
 
     return stats
