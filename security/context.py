@@ -64,6 +64,73 @@ def bind_user_context(ctx: UserContext | None) -> Iterator[UserContext | None]:
         reset_current_user_context(token)
 
 
+@dataclass(frozen=True)
+class ActiveResultMeta:
+    """最近一次 SQL 查询结果的轻量元数据摘要（用于分支 B 准入与回退判断）"""
+
+    columns: tuple[str, ...]
+    row_count: int
+    is_truncated: bool
+    preview_markdown: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "columns": list(self.columns),
+            "row_count": self.row_count,
+            "is_truncated": self.is_truncated,
+            "preview_markdown": self.preview_markdown,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> "ActiveResultMeta | None":
+        if not data or not isinstance(data, Mapping):
+            return None
+        cols = tuple(str(c) for c in (data.get("columns") or []))
+        if not cols:
+            return None
+        return cls(
+            columns=cols,
+            row_count=int(data.get("row_count", 0)),
+            is_truncated=bool(data.get("is_truncated", False)),
+            preview_markdown=str(data.get("preview_markdown", "")),
+        )
+
+
+_active_result_var: ContextVar[ActiveResultMeta | None] = ContextVar(
+    "current_active_result_meta", default=None
+)
+_incoming_active_result_var: ContextVar[ActiveResultMeta | None] = ContextVar(
+    "incoming_active_result_meta", default=None
+)
+
+
+def record_active_result(meta: ActiveResultMeta | None) -> None:
+    """记录本轮执行过程中产生的最新查询结果元数据。"""
+    _active_result_var.set(meta)
+
+
+def get_recorded_active_result() -> ActiveResultMeta | None:
+    """读取当前上下文中记录的最新查询结果元数据。"""
+    return _active_result_var.get()
+
+
+@contextmanager
+def bind_incoming_active_result(
+    meta: ActiveResultMeta | None,
+) -> Iterator[ActiveResultMeta | None]:
+    """在请求作用域内绑定上一轮查询结果摘要，供意图路由隐式读取。"""
+    token = _incoming_active_result_var.set(meta)
+    try:
+        yield meta
+    finally:
+        _incoming_active_result_var.reset(token)
+
+
+def get_incoming_active_result() -> ActiveResultMeta | None:
+    """读取当前请求绑定的上一轮查询结果摘要。"""
+    return _incoming_active_result_var.get()
+
+
 def build_user_context_from_user(user: Any) -> UserContext:
     """从 ORM User 对象抽取纯内存不可变 UserContext，避免流式阶段触发 Detached 访问。"""
     attrs = getattr(user, "attributes", None)

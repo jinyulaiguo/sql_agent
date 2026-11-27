@@ -14,7 +14,14 @@ class Settings(BaseSettings):
     deepseek_api_key: Optional[str] = None
     deepseek_base_url: str = "https://api.deepseek.com"
     model_name: str = "deepseek-chat"
+    enable_intent_router: bool = True
+    intent_model: Optional[str] = None
+    intent_timeout_seconds: float = 5.0
     log_level: str = "INFO"
+
+    @property
+    def effective_intent_model(self) -> str:
+        return self.intent_model or self.model_name
 
     @property
     def effective_llm_api_key(self) -> str:

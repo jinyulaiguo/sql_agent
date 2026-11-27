@@ -35,6 +35,9 @@ class PermissionPolicy:
     hidden_columns_by_table: Mapping[str, frozenset[str]] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    domain_tables: Mapping[str, frozenset[str]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     # 阶段二预留：表名(小写) -> 行级过滤条件模板
     row_filters_by_table: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({})
@@ -58,12 +61,32 @@ class PermissionPolicy:
         object.__setattr__(
             self, "hidden_columns_by_table", MappingProxyType(normalized_hidden)
         )
+        if not isinstance(self.domain_tables, MappingProxyType):
+            object.__setattr__(
+                self,
+                "domain_tables",
+                MappingProxyType(
+                    {d: frozenset(ts) for d, ts in self.domain_tables.items() if ts}
+                ),
+            )
         if not isinstance(self.row_filters_by_table, MappingProxyType):
             object.__setattr__(
                 self,
                 "row_filters_by_table",
                 MappingProxyType(dict(self.row_filters_by_table)),
             )
+
+    def get_domain_summary(self) -> dict[str, list[str]]:
+        """返回仅包含当前用户有权访问的业务域与表名摘要（防存在性泄漏）。"""
+        if self.domain_tables:
+            return {
+                domain: sorted(tables)
+                for domain, tables in sorted(self.domain_tables.items())
+                if tables
+            }
+        if self.allowed_tables:
+            return {"general": sorted(self.allowed_tables)}
+        return {}
 
     def is_table_allowed(self, table_name: str) -> bool:
         clean = (table_name or "").strip("`").lower()
@@ -153,11 +176,19 @@ class DatabasePolicyEngine(PolicyEngine):
             for t, cols in hidden_cols.items()
             if t in final_lower and cols
         }
+        final_domain_tables: dict[str, frozenset[str]] = {}
+        for domain, t_set in domain_to_tables.items():
+            matched = frozenset(
+                business_tables[t] for t in (t_set & final_lower) if t in business_tables
+            )
+            if matched:
+                final_domain_tables[domain] = matched
 
         return PermissionPolicy(
             role=role,
             allowed_tables=final_tables,
             hidden_columns_by_table=final_hidden,
+            domain_tables=final_domain_tables,
         )
 
 

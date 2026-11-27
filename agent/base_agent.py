@@ -9,16 +9,25 @@ import json
 from functools import lru_cache
 from typing import AsyncGenerator, Optional
 
+import anyio
 from loguru import logger
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from agent.context_builder import ContextBuilder
+from agent.intent_router import IntentDecision, IntentRoute, IntentRouter
 from agent.runtime import AgentRuntime
 from agent.state import AgentState
 from agent.tool_registry import ToolRegistry
 from agent.tools import execute_sql_tool, get_schema_tool, list_tables_tool
 from config.settings import get_settings
+from rag.retriever import get_retriever
+from security.context import (
+    ActiveResultMeta,
+    get_incoming_active_result,
+    record_active_result,
+)
+from security.permissions import get_current_policy
 
 
 class ListTablesArgs(BaseModel):
@@ -86,6 +95,11 @@ class TextToSQLAgent:
         self.model = self.settings.model_name
         self.context_builder = ContextBuilder()
         self.tool_registry = build_default_tool_registry()
+        self.intent_router = IntentRouter(
+            client=self.client,
+            model=self.settings.effective_intent_model,
+            timeout_seconds=self.settings.intent_timeout_seconds,
+        )
         self.runtime = AgentRuntime(
             client=self.client,
             model=self.model,
@@ -101,17 +115,182 @@ class TextToSQLAgent:
         """兼容外部调用的系统提示词构建方法。"""
         return self.context_builder.construct_system_prompt()
 
+    async def _stream_branch_b_reprocess(
+        self,
+        decision: IntentDecision,
+        active_result: ActiveResultMeta,
+        history: Optional[list[dict]],
+        raw_user_query: str,
+    ) -> AsyncGenerator[str, None]:
+        """分支 B：基于上一轮全量未截断结果做纯文本再加工（不重查数据库）。"""
+        yield json.dumps(
+            {"event": "thought", "data": "基于上一轮查询结果进行分析..."},
+            ensure_ascii=False,
+        )
+        prompt = (
+            "你是一个专业的数据分析师。请仅根据下面提供的【上一轮完整查询结果】，"
+            "回答用户的追问（如解读、原因分析、排序或总结），禁止编造表中不存在的数据。\n\n"
+            f"【上一轮查询结果 (共 {active_result.row_count} 行)】\n"
+            f"{active_result.preview_markdown}\n\n"
+            f"【用户追问】\n{decision.rewritten_query or raw_user_query}"
+        )
+        try:
+            resp = await asyncio.wait_for(
+                self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0,
+                    max_tokens=1500,
+                    stream=False,
+                ),
+                timeout=30.0,
+            )
+            answer = (resp.choices[0].message.content or "").strip() if resp.choices else ""
+            if not answer:
+                answer = "已完成结果分析，暂无更多补充说明。"
+        except Exception as e:
+            logger.error(f"分支 B 再加工失败: {e}")
+            answer = "分析上一轮结果时出现异常，请稍后重试或重新发起数据查询。"
+
+        yield json.dumps({"event": "content", "data": answer}, ensure_ascii=False)
+        yield json.dumps(
+            {"event": "message_append", "data": {"role": "assistant", "content": answer}},
+            ensure_ascii=False,
+        )
+        final_msgs = list(history or []) + [
+            {"role": "user", "content": raw_user_query},
+            {"role": "assistant", "content": answer},
+        ]
+        yield json.dumps({"event": "final_messages", "data": final_msgs}, ensure_ascii=False)
+
     async def stream_run(
         self,
         user_query: str,
         history: Optional[list[dict]] = None,
+        active_result: Optional[ActiveResultMeta] = None,
     ) -> AsyncGenerator[str, None]:
-        """Agent 流式主入口：组装上下文后交由 AgentRuntime 驱动执行。"""
+        """Agent 流式主入口：意图门控三分支分流 + ReAct 驱动执行。"""
         logger.info(f"用户查询 (Stream): {user_query}")
-        messages = self.context_builder.build_messages(user_query, history=history)
+        record_active_result(None)
+        if active_result is None:
+            active_result = get_incoming_active_result()
+
+        effective_query = user_query
+        prewarm_tables: list[str] = []
+        assumed_scope = ""
+
+        if self.settings.enable_intent_router:
+            yield json.dumps({"event": "thought", "data": "正在理解问题..."}, ensure_ascii=False)
+            policy = get_current_policy()
+            domain_summary = (
+                policy.get_domain_summary()
+                if policy is not None
+                else {"business": []}
+            )
+            allowed_tables = policy.allowed_tables if policy is not None else None
+
+            is_first_turn = not history
+            should_prewarm = (
+                is_first_turn and self.intent_router.classify_l1(user_query) is None
+            )
+
+            if should_prewarm:
+                async def _prewarm() -> list[str]:
+                    try:
+                        return await anyio.to_thread.run_sync(
+                            lambda: get_retriever().retrieve_related_schemas(
+                                user_query, n_results=5, allowed_tables=allowed_tables
+                            )
+                        )
+                    except Exception as e:
+                        logger.debug(f"首轮并行预热检索跳过: {e}")
+                        return []
+
+                (decision, _used_fallback), prewarm_tables = await asyncio.gather(
+                    self.intent_router.route(
+                        user_query=user_query,
+                        history=history,
+                        domain_summary=domain_summary,
+                        active_result=active_result,
+                    ),
+                    _prewarm(),
+                )
+            else:
+                decision, _used_fallback = await self.intent_router.route(
+                    user_query=user_query,
+                    history=history,
+                    domain_summary=domain_summary,
+                    active_result=active_result,
+                )
+
+            # 分支 A：轻量终结态（A1 闲聊/OOD、A2 跨业务域不支持、A3 硬歧义反问）
+            if decision.route in (
+                IntentRoute.TERMINATE_A1_CHAT_OOD,
+                IntentRoute.TERMINATE_A2_UNSUPPORTED,
+                IntentRoute.TERMINATE_A3_HARD_CLARIFY,
+            ):
+                reply = self.intent_router.render_terminal_reply(decision, domain_summary)
+                yield json.dumps({"event": "content", "data": reply}, ensure_ascii=False)
+                yield json.dumps(
+                    {
+                        "event": "message_append",
+                        "data": {"role": "assistant", "content": reply},
+                    },
+                    ensure_ascii=False,
+                )
+                final_msgs = list(history or []) + [
+                    {"role": "user", "content": user_query},
+                    {"role": "assistant", "content": reply},
+                ]
+                yield json.dumps({"event": "final_messages", "data": final_msgs}, ensure_ascii=False)
+                return
+
+            # 分支 B：基于上轮结果再加工（未通过全量/字段准入则自动回退分支 C）
+            if decision.route == IntentRoute.REPROCESS_B:
+                admitted, reason = self.intent_router.check_branch_b_admission(
+                    decision, active_result
+                )
+                if admitted and active_result is not None:
+                    async for ev in self._stream_branch_b_reprocess(
+                        decision=decision,
+                        active_result=active_result,
+                        history=history,
+                        raw_user_query=user_query,
+                    ):
+                        yield ev
+                    return
+                logger.info(f"分支 B 准入未通过 ({reason})，自动回退分支 C 重新查数")
+
+            # 分支 C：ReAct 安全查数
+            effective_query = decision.rewritten_query or user_query
+            if decision.route == IntentRoute.QUERY_C2_SOFT_AMBIGUOUS and decision.assumed_scope:
+                assumed_scope = decision.assumed_scope
+
+        runtime_query = effective_query
+        if prewarm_tables:
+            runtime_query += f"\n[系统提示：候选相关表参考: {', '.join(prewarm_tables)}]"
+        if assumed_scope:
+            runtime_query += f"\n[系统提示：按默认业务口径处理: {assumed_scope}]"
+
+        messages = self.context_builder.build_messages(runtime_query, history=history)
         state = AgentState(messages=messages)
-        async for event in self.runtime.stream_run(messages, state=state):
-            yield event
+        async for raw_event in self.runtime.stream_run(messages, state=state):
+            if assumed_scope:
+                try:
+                    ev = json.loads(raw_event)
+                    if ev.get("event") == "final_messages" and isinstance(ev.get("data"), list):
+                        scope_note = f"\n\n> **口径说明**：{assumed_scope}"
+                        yield json.dumps({"event": "content", "data": scope_note}, ensure_ascii=False)
+                        data_list = ev["data"]
+                        for m in reversed(data_list):
+                            if isinstance(m, dict) and m.get("role") == "assistant" and m.get("content"):
+                                m["content"] = f"{m['content']}{scope_note}"
+                                break
+                        yield json.dumps(ev, ensure_ascii=False)
+                        continue
+                except Exception:
+                    pass
+            yield raw_event
 
     def run(
         self,

@@ -159,6 +159,31 @@ class SessionStore:
             logger.error(f"异步读取会话历史失败 [{session_id}]: {e}")
             return None
 
+    def _result_meta_key(self, session_id: str) -> str:
+        return f"session_result_meta:{session_id}"
+
+    async def aset_result_meta(self, session_id: str, meta: dict) -> None:
+        """异步缓存当前会话最近一次 SQL 查询结果的轻量元数据（用于分支 B 准入判断）。"""
+        try:
+            await self._get_async_client().setex(
+                self._result_meta_key(session_id),
+                self.ttl,
+                json.dumps(meta, ensure_ascii=False),
+            )
+        except Exception as e:
+            logger.error(f"异步保存结果元数据失败 [{session_id}]: {e}")
+
+    async def aget_result_meta(self, session_id: str) -> dict | None:
+        """异步读取当前会话最近一次查询结果的轻量元数据。"""
+        try:
+            data = await self._get_async_client().get(self._result_meta_key(session_id))
+            if data:
+                return json.loads(data)
+            return None
+        except Exception as e:
+            logger.error(f"异步读取结果元数据失败 [{session_id}]: {e}")
+            return None
+
     async def asave_history(self, session_id: str, messages: list[dict]) -> None:
         """异步保存压缩后的会话历史到 Redis（带 TTL）。"""
         try:

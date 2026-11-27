@@ -5,7 +5,7 @@
 
 from sqlalchemy import text
 from db.engine import engine
-from security.context import get_current_user_context
+from security.context import ActiveResultMeta, get_current_user_context, record_active_result
 from security.data_masking import get_data_masker
 from security.permissions import get_current_policy
 from security.sql_validator import ensure_select_limit, validate_sql
@@ -58,21 +58,40 @@ def execute_query(sql_query: str, max_rows: int = 20) -> str:
             except Exception:
                 pass
             result = connection.execute(text(safe_sql))
-            rows = result.fetchmany(max_rows)
+            fetched = result.fetchmany(max_rows + 1)
+            is_truncated = len(fetched) > max_rows
+            rows = fetched[:max_rows]
 
             if not rows:
+                record_active_result(
+                    ActiveResultMeta(
+                        columns=tuple(str(k) for k in result.keys()),
+                        row_count=0,
+                        is_truncated=False,
+                        preview_markdown="未找到结果。",
+                    )
+                )
                 _log_sql_audit(safe_sql, status="ok", row_count=0)
                 return "未找到结果。"
 
             df = pd.DataFrame(rows, columns=result.keys())
             masked_df, masked_cols = get_data_masker().mask_dataframe(df)
+            md_output = masked_df.to_markdown(index=False)
+            record_active_result(
+                ActiveResultMeta(
+                    columns=tuple(str(c) for c in masked_df.columns),
+                    row_count=len(masked_df),
+                    is_truncated=is_truncated,
+                    preview_markdown=md_output[:4000],
+                )
+            )
             _log_sql_audit(
                 safe_sql,
                 status="ok",
                 row_count=len(masked_df),
                 masked_cols=masked_cols,
             )
-            return masked_df.to_markdown(index=False)
+            return md_output
     except Exception as e:
         logger.error(f"SQL 执行错误: {e}")
         _log_sql_audit(safe_sql, status="error", error=str(e))

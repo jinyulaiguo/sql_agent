@@ -13,7 +13,13 @@ from db.models import User
 from db.session_store import session_store
 from schemas.api import ChatRequest
 from security.auth import get_current_user
-from security.context import bind_user_context, build_user_context_from_user
+from security.context import (
+    ActiveResultMeta,
+    bind_incoming_active_result,
+    bind_user_context,
+    build_user_context_from_user,
+    get_recorded_active_result,
+)
 from services.session_service import (
     SessionOwnershipError,
     acheck_session_ownership,
@@ -54,11 +60,14 @@ async def chat_endpoint(
         )
 
     history = None
+    active_result = None
     try:
         if request.session_id:
             history = await aload_session_history_for_user(session_id, current_user.id)
             if history:
                 logger.info(f"加载会话历史 [{session_id}]，共 {len(history)} 条消息")
+            raw_meta = await session_store.aget_result_meta(session_id)
+            active_result = ActiveResultMeta.from_dict(raw_meta)
     except Exception:
         await session_store.arelease_session_lock(session_id, lock_token)
         raise
@@ -66,7 +75,7 @@ async def chat_endpoint(
     user_ctx = build_user_context_from_user(current_user)
 
     async def stream_generator():
-        with bind_user_context(user_ctx):
+        with bind_user_context(user_ctx), bind_incoming_active_result(active_result):
             try:
                 yield f'data: {{"event": "session", "data": "{session_id}"}}\n\n'
 
@@ -108,6 +117,11 @@ async def chat_endpoint(
                         user_id=current_user.id,
                         first_message=request.message,
                         messages=messages,
+                    )
+                new_result_meta = get_recorded_active_result()
+                if new_result_meta is not None:
+                    await session_store.aset_result_meta(
+                        session_id, new_result_meta.to_dict()
                     )
 
                 yield 'data: {"event": "done"}\n\n'

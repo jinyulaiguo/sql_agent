@@ -611,9 +611,13 @@ DDL: CREATE TABLE Customer (...)
 
 ## 九、架构演进预留项（2026-11-26 用户确认暂缓，后续补齐）
 
-### 9.1 🟡 表级访问控制升级为独立用户权限模块（RBAC）
-- **当前过渡方案**：在 `security/sql_validator.py` 与 `agent/tools.py` 中对 `users`、`chat_sessions`、`chat_messages` 及系统库做统一静态拦截。
-- **后续演进目标**：补齐独立用户权限模块（`security/permissions.py` + 用户角色体系），按当前登录用户的角色动态下发 `allowed_tables` 并透传至工具层与 SQL 校验层。
+### 9.1 🟡 表级访问控制升级为独立用户权限模块（RBAC + ABAC）
+- **阶段一已完成（2026-11-27）**：已落地 `table_assets` + `role_permissions` + `users.role/attributes` 极简权限表、不可变 `UserContext` (`contextvars` 透传)、`DatabasePolicyEngine`、RAG 元数据字段（`table_type`/`domain`）与 Vector+BM25 前置过滤、SQL AST 表/列/`SELECT *` 硬校验、独立脱敏模块 `security/data_masking.py` 与 `SQL_AUDIT` 日志。
+- **阶段二遗留演进目标（对应 `TODO-16`）**：
+  1. **动态工具裁剪（功能权限）**：进入 Agent 循环前按 `UserContext.allowed_tools` 裁剪 `export_excel`/`chart` 等工具，不暴露无权能力给 LLM；
+  2. **AST 行级 `WHERE` 子查询注入（ABAC）**：结合 `UserContext.attributes`（如 `region`/`dept_id`）与规则模板，在 `sqlglot` AST 层将受限表安全改写为保留原别名的带条件子查询（防止 `OR` 绕过且不误伤 CTE）；
+  3. **`result_id` 归属权校验**：引入导出与图表消费接口时，结果缓存强制绑定 `owner_user_id`，防止越权遍历下载；
+  4. **权限后台与 Redis 缓存**：补充角色/域/行级规则管理接口，并在 `PolicyEngine` 引入 Redis 权限缓存。
 
 ### 9.2 🟡 抽象 LLM Adapter 层以兼容多厂商/推理模型参数
 - **当前过渡方案**：已实测当前网关 `claude-haiku-4-5` 支持 `temperature=0` 与 `max_tokens`，先直接在 `AgentRuntime` 中固定传入。
