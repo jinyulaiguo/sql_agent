@@ -3,6 +3,7 @@
 基于 ChromaDB 向量数据库，通过 Embedding 相似度检索与用户问题相关的表。
 """
 
+from functools import lru_cache
 import chromadb
 from chromadb.utils import embedding_functions
 from config.settings import get_settings
@@ -122,4 +123,13 @@ class SchemaRetriever:
             return vector_ids[:n_results] if "vector_ids" in locals() else []
 
 
-retriever = SchemaRetriever()
+@lru_cache()
+def get_retriever() -> SchemaRetriever:
+    """惰性获取 SchemaRetriever 单例，避免 import 阶段加载 Embedding 模型与 ChromaDB。"""
+    return SchemaRetriever()
+
+
+def __getattr__(name: str):
+    if name == "retriever":
+        return get_retriever()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

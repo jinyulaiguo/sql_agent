@@ -4,8 +4,10 @@
 并结合本地中文注释配置增强语义描述。
 """
 
+from functools import lru_cache
+
 from sqlalchemy import text
-from db.engine import engine, inspector
+from db.engine import engine, get_inspector
 from schemas.schemas import TableSchema, ColumnSchema
 from exceptions import SchemaExtractionError
 from loguru import logger
@@ -32,7 +34,7 @@ class SchemaExtractor:
 
     def get_all_table_names(self) -> list[str]:
         """获取数据库中所有表名"""
-        return inspector.get_table_names()
+        return get_inspector().get_table_names()
 
     def get_table_schema(self, table_name: str) -> TableSchema:
         """
@@ -48,10 +50,11 @@ class SchemaExtractor:
             SchemaExtractionError: 提取失败时抛出
         """
         try:
-            inspector_columns = inspector.get_columns(table_name)
-            pk_constraint = inspector.get_pk_constraint(table_name)
+            insp = get_inspector()
+            inspector_columns = insp.get_columns(table_name)
+            pk_constraint = insp.get_pk_constraint(table_name)
             pks = pk_constraint.get("constrained_columns", [])
-            fks = inspector.get_foreign_keys(table_name)
+            fks = insp.get_foreign_keys(table_name)
 
             # 构建外键映射: 本地字段 -> 引用表.引用字段
             fk_map = {}
@@ -63,7 +66,7 @@ class SchemaExtractor:
 
             # 获取本地表级描述
             local_table_desc = self.local_descriptions.get(table_name, {})
-            table_comment = inspector.get_table_comment(table_name).get("text")
+            table_comment = insp.get_table_comment(table_name).get("text")
             # 优先级: 数据库注释 > 本地配置
             final_table_desc = table_comment or local_table_desc.get("description")
 
@@ -116,5 +119,13 @@ class SchemaExtractor:
         return schemas
 
 
-# 模块级单例
-schema_extractor = SchemaExtractor()
+@lru_cache()
+def get_schema_extractor() -> SchemaExtractor:
+    """惰性获取 SchemaExtractor 单例。"""
+    return SchemaExtractor()
+
+
+def __getattr__(name: str):
+    if name == "schema_extractor":
+        return get_schema_extractor()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -29,6 +29,7 @@ class AgentRuntime:
         timeout: float = 30.0,
         tool_concurrency_limit: int = 5,
         tool_timeout_seconds: float = 15.0,
+        max_tool_output_chars: int = 8000,
     ) -> None:
         self.client = client
         self.model = model
@@ -39,6 +40,26 @@ class AgentRuntime:
         self.timeout = timeout
         self.tool_concurrency_limit = max(1, tool_concurrency_limit)
         self.tool_timeout_seconds = tool_timeout_seconds
+        self.max_tool_output_chars = max(200, max_tool_output_chars)
+
+    def _prepare_llm_messages(self, messages: list[dict]) -> list[dict]:
+        """组装发往 LLM 的消息副本：仅在请求模型时截断超长 tool 输出，保留原状态与磁盘完整记录。"""
+        prepared: list[dict] = []
+        for msg in messages:
+            if (
+                msg.get("role") == "tool"
+                and isinstance(msg.get("content"), str)
+                and len(msg["content"]) > self.max_tool_output_chars
+            ):
+                truncated_msg = dict(msg)
+                truncated_msg["content"] = (
+                    msg["content"][: self.max_tool_output_chars]
+                    + f"\n\n... [工具结果过长，已截断为前 {self.max_tool_output_chars} 字符（完整记录已保留）；请缩小查询范围或指定具体列名]"
+                )
+                prepared.append(truncated_msg)
+            else:
+                prepared.append(msg)
+        return prepared
 
     async def _execute_tool_calls_batch(
         self,
@@ -67,7 +88,7 @@ class AgentRuntime:
             try:
                 return await self.client.chat.completions.create(
                     model=self.model,
-                    messages=messages,
+                    messages=self._prepare_llm_messages(messages),
                     tools=tools_schema,
                     tool_choice="auto",
                     temperature=self.temperature,

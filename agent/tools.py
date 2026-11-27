@@ -5,9 +5,9 @@
 """
 
 from typing import List
-from db.schema_extractor import schema_extractor
+from db.schema_extractor import get_schema_extractor
 from db.executor import execute_query
-from rag.retriever import retriever
+from rag.retriever import get_retriever
 from security.sql_validator import PROTECTED_TABLES
 from loguru import logger
 
@@ -33,7 +33,7 @@ def list_tables_tool(filter_query: str = None, top_k: int = 5) -> List[str]:
     try:
         if filter_query:
             logger.info(f"使用 RAG 检索相关表: '{filter_query}', top_k={top_k}")
-            relevant_tables = retriever.retrieve_related_schemas(
+            relevant_tables = get_retriever().retrieve_related_schemas(
                 filter_query, n_results=top_k
             )
             relevant_tables = [
@@ -47,7 +47,7 @@ def list_tables_tool(filter_query: str = None, top_k: int = 5) -> List[str]:
         logger.info("未提供检索词，返回数据库全部业务表名")
         return [
             t
-            for t in schema_extractor.get_all_table_names()
+            for t in get_schema_extractor().get_all_table_names()
             if t.lower() not in PROTECTED_TABLES
         ]
     except Exception as e:
@@ -74,7 +74,7 @@ def get_schema_tool(table_names: List[str]) -> str:
             if table.strip("`").lower() in PROTECTED_TABLES:
                 schemas_text.append(f"错误: 无权查看受保护的系统表 `{table}` 的结构。")
                 continue
-            schema = schema_extractor.get_table_schema(table)
+            schema = get_schema_extractor().get_table_schema(table)
             schemas_text.append(schema.to_text_representation())
         return "\n\n".join(schemas_text)
     except Exception as e:

@@ -4,6 +4,8 @@
 所有需要数据库访问的模块统一从此处导入。
 """
 
+from functools import lru_cache
+
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 from config.settings import get_settings
@@ -17,9 +19,19 @@ engine = create_engine(
     max_overflow=10,
 )
 
-inspector = inspect(engine)
-
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+@lru_cache()
+def get_inspector():
+    """惰性获取 SQLAlchemy Inspector，避免 import 阶段立即连库。"""
+    return inspect(engine)
+
+
+def __getattr__(name: str):
+    if name == "inspector":
+        return get_inspector()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def get_db():
     db = SessionLocal()

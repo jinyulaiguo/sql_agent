@@ -3,6 +3,7 @@
 将数据库 Schema 信息提取、文本化后，通过 Embedding 模型存入 ChromaDB。
 """
 
+from functools import lru_cache
 import os
 import chromadb
 from chromadb.utils import embedding_functions
@@ -64,4 +65,13 @@ class SchemaIndexer:
             logger.warning("未找到可索引的表。")
 
 
-indexer = SchemaIndexer()
+@lru_cache()
+def get_indexer() -> SchemaIndexer:
+    """惰性获取 SchemaIndexer 单例，避免 import 阶段加载 Embedding 模型。"""
+    return SchemaIndexer()
+
+
+def __getattr__(name: str):
+    if name == "indexer":
+        return get_indexer()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

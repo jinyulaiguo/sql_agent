@@ -282,7 +282,7 @@ def test_chat_realtime_jsonl_append_survives_mid_stream_error(
         )
         raise RuntimeError("模拟中途 LLM 流断开")
 
-    monkeypatch.setattr(chat_router.agent, "stream_run", _failing_stream_run)
+    monkeypatch.setattr(chat_router.get_agent(), "stream_run", _failing_stream_run)
 
     resp = client.post(
         "/api/chat",
@@ -363,7 +363,7 @@ def test_chat_rejects_concurrent_request_when_session_locked(
             ensure_ascii=False,
         )
 
-    monkeypatch.setattr(chat_router.agent, "stream_run", _controlled_stream_run)
+    monkeypatch.setattr(chat_router.get_agent(), "stream_run", _controlled_stream_run)
 
     async def _run() -> None:
         transport = httpx.ASGITransport(app=app)

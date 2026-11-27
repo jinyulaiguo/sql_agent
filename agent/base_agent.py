@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+from functools import lru_cache
 from typing import AsyncGenerator, Optional
 
 from loguru import logger
@@ -135,5 +136,13 @@ class TextToSQLAgent:
         return asyncio.run(_collect())
 
 
-# 全局 Agent 实例（client 和工具定义共享，messages 与 state 每次 run 独立）
-agent = TextToSQLAgent()
+@lru_cache()
+def get_agent() -> TextToSQLAgent:
+    """惰性获取 TextToSQLAgent 单例，避免 import 阶段初始化客户端与加载提示词。"""
+    return TextToSQLAgent()
+
+
+def __getattr__(name: str):
+    if name == "agent":
+        return get_agent()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

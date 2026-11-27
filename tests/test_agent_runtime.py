@@ -253,3 +253,83 @@ def test_tool_registry_timeout_and_runtime_semaphore_limit() -> None:
     events = asyncio.run(_run())
     assert 1 <= max_active <= 2, f"Semaphore 限流失效，实测最大并发={max_active}"
     assert [e["data"] for e in events if e["event"] == "content"] == ["限流完成"]
+
+
+def test_runtime_truncates_tool_output_only_for_llm_preserving_full_audit() -> None:
+    """验证仅在传给 LLM 时截断超长 tool 输出，state.messages 与 message_append 均保留完整内容。"""
+    long_text = "X" * 600
+    registry = ToolRegistry()
+    registry.register("echo", "echo text", EchoArgs, lambda text: long_text)
+
+    recorded_llm_inputs: list[list[dict]] = []
+
+    class CapturingCompletions(FakeCompletions):
+        async def create(self, **kwargs):
+            recorded_llm_inputs.append(kwargs["messages"])
+            return await super().create(**kwargs)
+
+    turns = [
+        [_make_chunk(tool_calls=[_make_tc_delta(0, tc_id="call_big", name="echo", args='{"text": "big"}')])],
+        [_make_chunk(content="收到")],
+    ]
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=CapturingCompletions(turns)))
+    runtime = AgentRuntime(
+        client=fake_client,
+        model="mock-model",
+        tool_registry=registry,
+        max_tool_output_chars=200,
+    )
+
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "big"}]
+    state = AgentState(messages=list(messages))
+
+    async def _collect():
+        return [json.loads(raw) async for raw in runtime.stream_run(messages, state=state)]
+
+    events = asyncio.run(_collect())
+
+    # 1. 发给 LLM 的第二轮入参中 tool 内容已被截断
+    second_turn_tool_msgs = [m for m in recorded_llm_inputs[1] if m.get("role") == "tool"]
+    assert len(second_turn_tool_msgs) == 1
+    llm_tool_content = second_turn_tool_msgs[0]["content"]
+    assert "已截断为前 200 字符" in llm_tool_content
+    assert len(llm_tool_content) < 350
+
+    # 2. 内存状态与写入磁盘 JSONL 的 message_append 事件均保留完整 600 字符
+    state_tool_msgs = [m for m in state.messages if m.get("role") == "tool"]
+    assert state_tool_msgs[0]["content"] == long_text
+    appended_tool_events = [
+        e["data"] for e in events if e["event"] == "message_append" and e["data"].get("role") == "tool"
+    ]
+    assert appended_tool_events[0]["content"] == long_text
+
+
+def test_lazy_module_imports_do_not_connect_db_or_load_embeddings() -> None:
+    """验证隔离子进程中 import 核心模块时不会触发 MySQL inspect 或 ChromaDB/Embedding 加载。"""
+    import subprocess
+    import sys
+
+    probe = """
+import sqlalchemy, chromadb
+def _forbid(*args, **kwargs):
+    raise AssertionError("import 阶段禁止触发连库或加载向量库！")
+
+sqlalchemy.inspect = _forbid
+chromadb.PersistentClient = _forbid
+
+import db.engine
+import db.schema_extractor
+import rag.retriever
+import rag.indexer
+import agent.tools
+import agent.base_agent
+import api_server
+print("LAZY_IMPORT_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "LAZY_IMPORT_OK" in proc.stdout

@@ -618,3 +618,11 @@ DDL: CREATE TABLE Customer (...)
 ### 9.2 🟡 抽象 LLM Adapter 层以兼容多厂商/推理模型参数
 - **当前过渡方案**：已实测当前网关 `claude-haiku-4-5` 支持 `temperature=0` 与 `max_tokens`，先直接在 `AgentRuntime` 中固定传入。
 - **后续演进目标**：引入 `agent/llm_adapter.py` 封装不同模型（如 `o1`/`o3`/`deepseek-reasoner`/带思考模式模型）的能力矩阵，自动适配 `temperature`、`max_completion_tokens` 与流式解析差异。
+
+### 9.3 🔵 大数据量结果全量分析沙箱（Code Interpreter）
+- **当前过渡方案**：`TODO-05` 中 `ToolRegistry` 保留完整执行结果，仅在传入 LLM 时于 `AgentRuntime._prepare_llm_messages` 截断超长 `tool` 输出（默认 `8000` 字符）以防爆上下文窗口。
+- **问题场景**：当工具/SQL 返回大数据量结果，且后续业务分析**确实需要基于全量数据**（如全量统计建模、异常检测、趋势计算等，无法靠前 N 行或截断解决）时，直接让 LLM 消费全量原始数据既不可行也不准确。
+- **后续演进目标**：
+  1. **全量数据落盘**：将超大数据结果导出为临时结构化文件（如 CSV / Parquet / JSON），仅向 LLM 返回文件路径、Schema 与样本预览；
+  2. **隔离沙箱执行（Sandbox / Code Interpreter）**：提供安全隔离的 Python 运行环境（如容器/受限子进程沙箱），由 LLM 编写 Python（Pandas/NumPy）分析脚本处理该全量数据文件，并将聚合后的精简结论/图表输出到沙箱结果文件；
+  3. **只读最终结果文件**：LLM 仅读取沙箱生成的精简结果文件完成最终业务解读，避免将海量原始明细塞入模型上下文。

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from loguru import logger
 
-from agent.base_agent import agent
+from agent.base_agent import get_agent
 from db.message_log_store import message_log_store
 from db.models import User
 from db.session_store import session_store
@@ -77,7 +77,7 @@ async def chat_endpoint(
 
             messages = None
             try:
-                async for chunk_str in agent.stream_run(request.message, history=history):
+                async for chunk_str in get_agent().stream_run(request.message, history=history):
                     try:
                         chunk_data = json.loads(chunk_str)
                         event_name = chunk_data.get("event")
