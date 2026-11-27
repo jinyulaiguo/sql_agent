@@ -176,6 +176,7 @@ class TextToSQLAgent:
             active_result = get_incoming_active_result()
 
         effective_query = user_query
+        rag_query = ""
         prewarm_tables: list[str] = []
         assumed_scope = ""
 
@@ -263,12 +264,28 @@ class TextToSQLAgent:
 
             # 分支 C：ReAct 安全查数
             effective_query = decision.rewritten_query or user_query
+            rag_query = (decision.rag_query or "").strip()
             if decision.route == IntentRoute.QUERY_C2_SOFT_AMBIGUOUS and decision.assumed_scope:
                 assumed_scope = decision.assumed_scope
+
+            # 若 L2 将口语改写为规范检索词且与原句不同（或此前未预热），用 rag_query 精准刷新候选表
+            if rag_query and (rag_query != user_query.strip() or not prewarm_tables):
+                try:
+                    refreshed = await anyio.to_thread.run_sync(
+                        lambda: get_retriever().retrieve_related_schemas(
+                            rag_query, n_results=5, allowed_tables=allowed_tables
+                        )
+                    )
+                    if refreshed:
+                        prewarm_tables = refreshed
+                except Exception as e:
+                    logger.debug(f"使用 rag_query 刷新候选表跳过: {e}")
 
         runtime_query = effective_query
         if prewarm_tables:
             runtime_query += f"\n[系统提示：候选相关表参考: {', '.join(prewarm_tables)}]"
+        if rag_query:
+            runtime_query += f"\n[系统提示：如需再次调用 list_tables_tool，建议优先使用标准检索词: {rag_query}]"
         if assumed_scope:
             runtime_query += f"\n[系统提示：按默认业务口径处理: {assumed_scope}]"
 

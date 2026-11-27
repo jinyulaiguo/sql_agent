@@ -214,3 +214,73 @@ async def test_base_agent_three_branch_orchestration_and_prewarm():
     contents = "".join(e["data"] for e in events_c2 if e["event"] == "content")
     assert "1000 元" in contents
     assert "默认按近 30 天已支付订单总额统计" in contents
+
+
+@pytest.mark.anyio
+async def test_synonym_scoping_and_rag_query_refresh():
+    """验证业务同义词仅按用户有权域注入（防泄漏），且 L2 改写的 rag_query 会刷新 RAG 候选表。"""
+    router = IntentRouter(client=None)
+    scoped_hints = router.build_scoped_synonym_hints({"catalog_domain": ["Album", "Track"]})
+    assert "歌曲 音轨" in scoped_hints
+    assert "Employee" not in scoped_hints
+    assert "Invoice" not in scoped_hints
+
+    agent = TextToSQLAgent.__new__(TextToSQLAgent)
+    agent.settings = SimpleNamespace(
+        enable_intent_router=True,
+        effective_intent_model="mock-model",
+        intent_timeout_seconds=5.0,
+    )
+    agent.model = "mock-model"
+    agent.client = MagicMock()
+    agent.context_builder = MagicMock()
+    captured_queries: list[str] = []
+    agent.context_builder.build_messages.side_effect = lambda q, history=None: (
+        captured_queries.append(q) or [{"role": "user", "content": q}]
+    )
+
+    agent.intent_router = MagicMock()
+    agent.intent_router.classify_l1.return_value = None
+    agent.intent_router.route = AsyncMock(
+        return_value=(
+            IntentDecision(
+                route=IntentRoute.QUERY_C1_CLEAR,
+                rewritten_query="查询去年消费总金额最高的客户",
+                rag_query="客户 订单 发票 消费金额 Customer Invoice Total",
+            ),
+            False,
+        )
+    )
+
+    async def _fake_runtime_stream(messages, state=None):
+        yield json.dumps({"event": "content", "data": "最高客户是 A。"}, ensure_ascii=False)
+
+    agent.runtime = MagicMock()
+    agent.runtime.stream_run = MagicMock(side_effect=_fake_runtime_stream)
+    fake_retriever = MagicMock()
+    fake_retriever.retrieve_related_schemas.side_effect = [
+        ["Album"],
+        ["Customer", "Invoice"],
+    ]
+
+    policy = PermissionPolicy(
+        role="sales_analyst",
+        allowed_tables=frozenset({"Album", "Customer", "Invoice"}),
+        domain_tables={
+            "catalog_domain": frozenset({"Album"}),
+            "sales_domain": frozenset({"Customer", "Invoice"}),
+        },
+    )
+
+    with (
+        patch("agent.base_agent.get_current_policy", return_value=policy),
+        patch("agent.base_agent.get_retriever", return_value=fake_retriever),
+    ):
+        async for _ in agent.stream_run("去年谁充的钱最多？"):
+            pass
+
+    assert fake_retriever.retrieve_related_schemas.call_count == 2
+    second_call_query = fake_retriever.retrieve_related_schemas.call_args_list[1].args[0]
+    assert second_call_query == "客户 订单 发票 消费金额 Customer Invoice Total"
+    assert "Customer, Invoice" in captured_queries[0]
+    assert "客户 订单 发票 消费金额 Customer Invoice Total" in captured_queries[0]

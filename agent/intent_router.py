@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from enum import Enum
 import json
+from pathlib import Path
 import re
 import time
 from typing import Any
@@ -39,6 +40,7 @@ class IntentDecision(BaseModel):
 
     route: IntentRoute = IntentRoute.QUERY_C1_CLEAR
     rewritten_query: str = ""
+    rag_query: str = ""
     assumed_scope: str = ""
     clarify_options: list[str] = Field(default_factory=list)
     needs_full_data: bool = False
@@ -74,6 +76,18 @@ def _strip_json_fences(raw: str) -> str:
     return text
 
 
+_DEFAULT_SYNONYMS_PATH = Path(__file__).resolve().parent.parent / "config" / "synonyms.json"
+
+
+def _load_synonyms_config(path: Path = _DEFAULT_SYNONYMS_PATH) -> dict[str, list[dict[str, Any]]]:
+    try:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning(f"加载同义词配置失败 ({path}): {e}")
+    return {}
+
+
 class IntentRouter:
     """L1/L2 意图识别与三分支路由门控"""
 
@@ -82,6 +96,7 @@ class IntentRouter:
         client: AsyncOpenAI | None = None,
         model: str | None = None,
         timeout_seconds: float | None = None,
+        synonyms_path: Path = _DEFAULT_SYNONYMS_PATH,
     ) -> None:
         settings = get_settings()
         self.client = client
@@ -91,6 +106,27 @@ class IntentRouter:
             if timeout_seconds is not None
             else settings.intent_timeout_seconds
         )
+        self._synonyms_by_domain = _load_synonyms_config(synonyms_path)
+
+    def build_scoped_synonym_hints(
+        self, domain_summary: dict[str, list[str]] | None
+    ) -> str:
+        """仅加载当前用户有权访问的业务域同义词映射，严禁泄露无权域词汇。"""
+        if not self._synonyms_by_domain or not domain_summary:
+            return "（无）"
+
+        allowed_domains = set(domain_summary.keys())
+        lines: list[str] = []
+        for domain, entries in self._synonyms_by_domain.items():
+            # 若业务未按具体域细分（如仅 general 兜底），不注入特定域词汇；严格按域隔离
+            if domain not in allowed_domains:
+                continue
+            for item in entries or []:
+                cols = item.get("colloquial") or []
+                std = item.get("standard") or ""
+                if cols and std:
+                    lines.append(f"- 口语[{', '.join(cols)}] -> 规范业务词[{std}]")
+        return "\n".join(lines) if lines else "（无）"
 
     def classify_l1(self, user_query: str) -> IntentDecision | None:
         """L1 确定性规则快筛（毫秒级，零 LLM 成本）。未命中返回 None。"""
@@ -148,6 +184,7 @@ class IntentRouter:
             if active_result is not None
             else "（无上轮查询结果）"
         )
+        synonym_block = self.build_scoped_synonym_hints(domain_summary)
 
         system_prompt = (
             "你是企业级 Text-to-SQL 系统的意图路由门控器，仅输出严格 JSON，不要输出任何额外说明或长文案。\n"
@@ -160,8 +197,13 @@ class IntentRouter:
             "若需要重排/筛选/全量统计请置 needs_full_data=true，并列出 required_columns。\n"
             "- QUERY_C1_CLEAR: 明确需要查询数据库获取新数据的业务问题。\n"
             "- QUERY_C2_SOFT_AMBIGUOUS: 常见模糊词（如“最近”、“最好”、“热门”），直接放行并在 assumed_scope 给出合理默认口径（如“默认按近 30 天统计”、“默认按金额降序”）。\n\n"
+            "重要改写要求：\n"
+            "1. rewritten_query：结合历史做指代消解并将口语书面化，输出完整独立问题（供推理模型写 SQL）。\n"
+            "2. rag_query：专门供 RAG 检索（Vector + BM25）使用！请参考同义词映射去除口语虚词（如“帮我看看”、“去年”、“到底谁”），"
+            "提纯并扩展为规范的业务实体词与相关英文表名（如“客户 订单 发票 消费金额 Customer Invoice Total”）。\n\n"
             "输出 JSON Schema:\n"
-            '{"route": "<枚举>", "rewritten_query": "<结合历史指代消解后的完整独立问题>", '
+            '{"route": "<枚举>", "rewritten_query": "<完整独立问题>", '
+            '"rag_query": "<去口语化的规范RAG检索词>", '
             '"assumed_scope": "<仅C2填写默认口径说明，否则空串>", '
             '"clarify_options": ["<仅A3填写选项>"], '
             '"needs_full_data": false, "required_columns": [], "reason_code": "<简短英文原因>"}'
@@ -170,6 +212,7 @@ class IntentRouter:
         user_prompt = (
             f"【最近对话】\n{history_block}\n\n"
             f"【当前用户有权访问的业务域与表】\n{domain_block}\n\n"
+            f"【业务口语同义词参考】\n{synonym_block}\n\n"
             f"【上一轮查询结果摘要】\n{result_block}\n\n"
             f"【当前用户输入】\n{user_query}"
         )
@@ -201,6 +244,7 @@ class IntentRouter:
             fallback = IntentDecision(
                 route=IntentRoute.QUERY_C1_CLEAR,
                 rewritten_query=user_query,
+                rag_query=user_query,
                 reason_code="no_llm_client_fail_open",
             )
             return fallback, True
@@ -228,10 +272,13 @@ class IntentRouter:
             decision = IntentDecision.model_validate(parsed)
             if not decision.rewritten_query.strip():
                 decision.rewritten_query = user_query
+            if not decision.rag_query.strip():
+                decision.rag_query = decision.rewritten_query
             latency_ms = round((time.perf_counter() - started) * 1000, 1)
             logger.info(
                 f"INTENT_ROUTE | stage=L2 route={decision.route.value} latency_ms={latency_ms} "
-                f"fallback=False rewritten={decision.rewritten_query[:80]!r}"
+                f"fallback=False rewritten={decision.rewritten_query[:80]!r} "
+                f"rag_query={decision.rag_query[:80]!r}"
             )
             return decision, False
         except Exception as e:
@@ -244,6 +291,7 @@ class IntentRouter:
                 IntentDecision(
                     route=IntentRoute.QUERY_C1_CLEAR,
                     rewritten_query=user_query,
+                    rag_query=user_query,
                     reason_code="l2_fail_open",
                 ),
                 True,

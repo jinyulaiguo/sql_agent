@@ -1,0 +1,32 @@
+{
+  "catalog_domain": [
+    {
+      "colloquial": ["歌", "曲子", "音乐", "单曲", "热歌", "好听的歌"],
+      "standard": "歌曲 音轨 专辑 歌手 流派 Track Album Artist Genre"
+    },
+    {
+      "colloquial": ["歌单", "播放列表", "合集"],
+      "standard": "歌单 播放列表 Playlist PlaylistTrack"
+    },
+    {
+      "colloquial": ["格式", "音频类型", "mp3"],
+      "standard": "媒体类型 MediaType"
+    }
+  ],
+  "sales_domain": [
+    {
+      "colloquial": ["充钱", "花钱", "消费", "买单", "下单", "流水", "卖得最好", "销售额", "营业额"],
+      "standard": "客户 订单 发票 消费金额 明细 Customer Invoice InvoiceLine Total"
+    },
+    {
+      "colloquial": ["金主", "买家", "用户", "谁买得多"],
+      "standard": "客户 Customer Invoice"
+    }
+  ],
+  "hr_domain": [
+    {
+      "colloquial": ["老板", "手底下", "员工", "销售代表", "客服", "打工人"],
+      "standard": "员工 汇报关系 职位 Employee ReportsTo"
+    }
+  ]
+}
