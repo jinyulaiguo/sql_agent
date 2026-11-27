@@ -4,11 +4,13 @@
 """
 
 import asyncio
+import functools
 import inspect
 import json
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import anyio
 from loguru import logger
 from pydantic import BaseModel, ValidationError
 
@@ -65,9 +67,14 @@ class ToolRegistry:
         """导出所有已注册工具的 OpenAI Schema 列表。"""
         return [tool.to_openai_schema() for tool in self._tools.values()]
 
-    async def execute(self, name: str, raw_arguments: str) -> tuple[str, dict[str, Any], bool]:
+    async def execute(
+        self,
+        name: str,
+        raw_arguments: str,
+        timeout_seconds: float | None = 15.0,
+    ) -> tuple[str, dict[str, Any], bool]:
         """
-        解析 JSON 参数、通过 Pydantic 校验并执行工具。
+        解析 JSON 参数、通过 Pydantic 校验并带超时保护地执行工具。
 
         Returns:
             tuple[str, dict, bool]: (执行结果字符串, 解析后的参数字典, 是否发生错误)
@@ -96,11 +103,22 @@ class ToolRegistry:
         kwargs = validated.model_dump()
         try:
             if inspect.iscoroutinefunction(tool.func):
-                result = await tool.func(**kwargs)
+                coro = tool.func(**kwargs)
             else:
-                loop = asyncio.get_running_loop()
-                result = await loop.run_in_executor(None, lambda: tool.func(**kwargs))
+                coro = anyio.to_thread.run_sync(functools.partial(tool.func, **kwargs))
+
+            if timeout_seconds is not None and timeout_seconds > 0:
+                result = await asyncio.wait_for(coro, timeout=timeout_seconds)
+            else:
+                result = await coro
             return str(result), kwargs, False
+        except TimeoutError:
+            logger.error(f"⏱️ 工具 {name} 执行超时 (>{timeout_seconds}s)")
+            return (
+                f"工具执行超时（>{timeout_seconds}s），请简化查询或拆分子步骤后重试。",
+                kwargs,
+                True,
+            )
         except Exception as e:
             logger.error(f"❌ 工具 {name} 执行失败: {e}")
             return f"工具执行错误: {e}", kwargs, True

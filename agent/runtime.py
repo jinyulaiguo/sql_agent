@@ -27,6 +27,8 @@ class AgentRuntime:
         temperature: float = 0.0,
         max_tokens: int = 2048,
         timeout: float = 30.0,
+        tool_concurrency_limit: int = 5,
+        tool_timeout_seconds: float = 15.0,
     ) -> None:
         self.client = client
         self.model = model
@@ -35,6 +37,28 @@ class AgentRuntime:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.timeout = timeout
+        self.tool_concurrency_limit = max(1, tool_concurrency_limit)
+        self.tool_timeout_seconds = tool_timeout_seconds
+
+    async def _execute_tool_calls_batch(
+        self,
+        tool_calls: list[dict],
+    ) -> list[tuple[dict, str, dict, bool]]:
+        """使用 Semaphore 限流并发执行单轮多个 tool_calls，并保持原始返回顺序。"""
+        semaphore = asyncio.Semaphore(self.tool_concurrency_limit)
+
+        async def _run_one(tool_call: dict) -> tuple[dict, str, dict, bool]:
+            function_name = tool_call["function"]["name"]
+            arguments_str = tool_call["function"]["arguments"]
+            async with semaphore:
+                result, parsed_args, is_error = await self.tool_registry.execute(
+                    function_name,
+                    arguments_str,
+                    timeout_seconds=self.tool_timeout_seconds,
+                )
+            return tool_call, result, parsed_args, is_error
+
+        return list(await asyncio.gather(*(_run_one(tc) for tc in tool_calls)))
 
     async def _create_stream_with_retry(self, messages: list[dict], tools_schema: list[dict]):
         """发起带超时、确定性参数及瞬时错误指数退避重试的流式请求。"""
@@ -131,16 +155,15 @@ class AgentRuntime:
                     for tool_call in tool_calls:
                         function_name = tool_call["function"]["name"]
                         arguments_str = tool_call["function"]["arguments"]
-
                         logger.info(f"🔧 准备执行工具: {function_name} | 原始参数: {arguments_str}")
                         yield json.dumps(
                             {"event": "tool", "data": f"执行动作: {function_name}"},
                             ensure_ascii=False,
                         )
 
-                        result, parsed_args, is_error = await self.tool_registry.execute(
-                            function_name, arguments_str
-                        )
+                    batch_results = await self._execute_tool_calls_batch(tool_calls)
+                    for tool_call, result, parsed_args, is_error in batch_results:
+                        function_name = tool_call["function"]["name"]
                         run_state.record_tool_call(function_name, parsed_args, is_error=is_error)
                         if function_name == "get_schema_tool" and not is_error:
                             run_state.fetched_tables.update(parsed_args.get("table_names", []))

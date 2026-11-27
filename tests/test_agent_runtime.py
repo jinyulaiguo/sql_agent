@@ -116,3 +116,140 @@ def test_runtime_stream_tool_call_and_self_correction() -> None:
         {"name": "echo", "arguments": {"text": "ok"}},
     ]
     assert state.consecutive_errors == 0
+
+
+def test_runtime_parallel_tool_calls_preserve_order_and_speedup() -> None:
+    """验证单轮多 tool_calls 使用 asyncio.gather 并发提速且严格保持返回顺序。"""
+    import time
+
+    class SlowEchoArgs(BaseModel):
+        label: str
+        delay: float
+
+    def slow_echo(label: str, delay: float) -> str:
+        time.sleep(delay)
+        return f"DONE:{label}"
+
+    registry = ToolRegistry()
+    registry.register("slow_echo", "slow echo", SlowEchoArgs, slow_echo)
+
+    turns = [
+        # Turn 1: 第一个工具故意慢于第二个，验证并发耗时 < 串行和，且顺序仍按 call_1 -> call_2 -> call_3
+        [
+            _make_chunk(
+                tool_calls=[
+                    _make_tc_delta(0, tc_id="call_1", name="slow_echo", args='{"label": "first", "delay": 0.16}'),
+                    _make_tc_delta(1, tc_id="call_2", name="slow_echo", args='{"label": "second", "delay": 0.05}'),
+                    _make_tc_delta(2, tc_id="call_3", name="slow_echo", args='{"label": "third", "delay": 0.12}'),
+                ]
+            ),
+        ],
+        [
+            _make_chunk(content="并发完成"),
+        ],
+    ]
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions(turns)))
+    runtime = AgentRuntime(
+        client=fake_client,
+        model="mock-model",
+        tool_registry=registry,
+        tool_concurrency_limit=5,
+        tool_timeout_seconds=5.0,
+    )
+
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "parallel"}]
+    state = AgentState(messages=list(messages))
+
+    async def _collect():
+        t0 = time.perf_counter()
+        events = [json.loads(raw) async for raw in runtime.stream_run(messages, state=state)]
+        return events, time.perf_counter() - t0
+
+    events, elapsed = asyncio.run(_collect())
+    assert elapsed < 0.28, f"多工具未并发执行，耗时 {elapsed:.3f}s（串行需 >=0.33s）"
+
+    tool_msgs = [m for m in state.messages if m.get("role") == "tool"]
+    assert [(m["tool_call_id"], m["content"]) for m in tool_msgs] == [
+        ("call_1", "DONE:first"),
+        ("call_2", "DONE:second"),
+        ("call_3", "DONE:third"),
+    ]
+    assert [e["data"] for e in events if e["event"] == "content"] == ["并发完成"]
+
+
+def test_tool_registry_timeout_and_runtime_semaphore_limit() -> None:
+    """验证 ToolRegistry 超时拦截及 AgentRuntime Semaphore 并发上限控制。"""
+    import threading
+    import time
+
+    class SleepArgs(BaseModel):
+        delay: float
+        idx: int = 0
+
+    def timeout_sleep(delay: float, idx: int = 0) -> str:
+        time.sleep(delay)
+        return f"ok:{idx}"
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    def tracked_sleep(delay: float, idx: int = 0) -> str:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(delay)
+            return f"ok:{idx}"
+        finally:
+            with lock:
+                active -= 1
+
+    registry = ToolRegistry()
+    registry.register("timeout_sleep", "timeout sleep", SleepArgs, timeout_sleep)
+    registry.register("tracked_sleep", "sleep", SleepArgs, tracked_sleep)
+
+    # 1. 验证工具级超时拦截
+    res, _, is_err = asyncio.run(
+        registry.execute("timeout_sleep", '{"delay": 0.4}', timeout_seconds=0.05)
+    )
+    assert is_err is True
+    assert "超时" in res
+
+    # 2. 验证 Semaphore(2) 限制单轮 5 个 tool_calls 的最大同时活跃数 <= 2
+    turns = [
+        [
+            _make_chunk(
+                tool_calls=[
+                    _make_tc_delta(
+                        i,
+                        tc_id=f"c_{i}",
+                        name="tracked_sleep",
+                        args=json.dumps({"delay": 0.08, "idx": i}),
+                    )
+                    for i in range(5)
+                ]
+            )
+        ],
+        [_make_chunk(content="限流完成")],
+    ]
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions(turns)))
+    runtime = AgentRuntime(
+        client=fake_client,
+        model="mock-model",
+        tool_registry=registry,
+        tool_concurrency_limit=2,
+        tool_timeout_seconds=5.0,
+    )
+
+    async def _run():
+        events = [
+            json.loads(raw)
+            async for raw in runtime.stream_run([{"role": "user", "content": "limit"}])
+        ]
+        return events
+
+    events = asyncio.run(_run())
+    assert 1 <= max_active <= 2, f"Semaphore 限流失效，实测最大并发={max_active}"
+    assert [e["data"] for e in events if e["event"] == "content"] == ["限流完成"]
