@@ -1,8 +1,13 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 from typing import Optional
 
+DEFAULT_SECRET_KEY = "60e9095699478f79f6f69f8999a0956d9876543210abcdef"
+
+
 class Settings(BaseSettings):
+    app_env: str = "development"
     # DeepSeek / OpenAI / LiteLLM API Configuration
     llm_api_key: Optional[str] = None
     llm_base_url: Optional[str] = None
@@ -35,11 +40,17 @@ class Settings(BaseSettings):
     max_history_rounds: int = 5  # 最大保留对话轮数
     
     # Auth & JWT Configuration
-    secret_key: str = "60e9095699478f79f6f69f8999a0956d9876543210abcdef" # 建议从环境变量读取
+    secret_key: str = DEFAULT_SECRET_KEY  # 生产环境必须通过环境变量覆写
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24 * 30  # 默认 30 天
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @model_validator(mode="after")
+    def _validate_production_secret(self) -> "Settings":
+        if self.app_env.lower() == "production" and self.secret_key == DEFAULT_SECRET_KEY:
+            raise ValueError("生产环境禁止使用默认 secret_key，请通过环境变量 SECRET_KEY 配置强密钥。")
+        return self
 
     @property
     def database_url(self) -> str:

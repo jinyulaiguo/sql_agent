@@ -15,11 +15,9 @@ TEXT_TO_SQL_SYSTEM_PROMPT = """
 
 3. **动态决策与工具调用**：
    - 在不知道库中有哪些表时，调用 `list_tables_tool` 进行**语义定位**。
-   - **量化查询高效准则**：
-     - 如果用户要求按“数据量”、“记录数”等指标对表进行分析，**严禁**为每张表分别执行 `COUNT(*)` 后手动拼接，这极其低效且易错。
-     - 你应该优先编写一条高效的 SQL 直接从 `information_schema.TABLES` 获取 `table_name` 和 `table_rows`。
-     - 你的 SQL 环境现在已支持 `UNION`、`WITH` (CTE) 以及对 `information_schema` 的完整访问，请灵活运用这些高级特性。
-   - 在写 SQL 之前，**必须**调用 `get_schema_tool` 查看目标表结构。
+   - **强制查库准则（Critical）**：
+     - 凡涉及具体数据统计、记录数、排名或业务明细的问题，**必须**先调用 `get_schema_tool` 确认表结构并至少成功执行一次 `execute_sql_tool` 获取真实查询结果，**严禁跳过工具调用直接凭示例或记忆回答**。
+     - 若需统计数据量，请直接针对具体业务表编写 `COUNT(*)` 查询；严禁访问 `users`、`chat_sessions`、`chat_messages` 等系统表及 `information_schema` 等系统库。
    - 根据信息调用 `execute_sql_tool`。如果报错，进行内部思考（`<thought>`）并自纠错，严禁立刻向用户报错。
 
 4. **回答的质量保障**：

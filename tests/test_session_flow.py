@@ -1,5 +1,8 @@
 """Layer 1: 有状态用户/会话持久化与自动清理闭环测试"""
 
+import asyncio
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -7,7 +10,14 @@ from api_server import app
 from db.engine import SessionLocal
 from db.models import ChatMessage, ChatSession, User
 from db.session_store import session_store
-from services.session_service import get_cached_history, persist_session_messages
+from services.session_service import (
+    SessionOwnershipError,
+    aload_session_history_for_user,
+    apersist_session_messages,
+    get_cached_history,
+    load_session_history_for_user,
+    persist_session_messages,
+)
 from tests.test_cleanup import (
     make_test_session_id,
     make_test_title,
@@ -105,3 +115,121 @@ def test_autotest_tracker_leaves_zero_residue() -> None:
     assert stats["mysql_sessions"] == 1
     assert stats["mysql_messages"] == 2
     assert session_store.client.get(f"session:{session_id}") is None
+
+
+def test_chat_cross_user_session_forbidden_and_mysql_fallback(
+    autotest_tracker: dict[str, list[str]],
+) -> None:
+    """验证跨用户访问他人 session_id 返回 403，且 Redis 失效时可从 MySQL 回填历史。"""
+    run_id = new_run_id()
+    user_a = make_test_username(run_id, "ua")
+    user_b = make_test_username(run_id, "ub")
+    session_id = make_test_session_id(run_id, "own")
+    autotest_tracker["usernames"].extend([user_a, user_b])
+    autotest_tracker["session_ids"].append(session_id)
+
+    client = TestClient(app)
+    assert client.post("/api/v1/auth/register", json={"username": user_a, "password": "TestPass123!"}).status_code == 201
+    assert client.post("/api/v1/auth/register", json={"username": user_b, "password": "TestPass123!"}).status_code == 201
+
+    token_b = client.post("/api/v1/auth/login", json={"username": user_b, "password": "TestPass123!"}).json()["access_token"]
+
+    db = SessionLocal()
+    try:
+        ua_id = db.query(User).filter(User.username == user_a).first().id
+    finally:
+        db.close()
+
+    persist_session_messages(
+        session_id=session_id,
+        user_id=ua_id,
+        first_message=make_test_title("归属测试"),
+        messages=[{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}],
+    )
+
+    # 1. User B 尝试携带 User A 的 session_id 请求 /api/chat -> 必须 403
+    resp = client.post(
+        "/api/chat",
+        headers={"Authorization": f"Bearer {token_b}"},
+        json={"message": "继续追问", "session_id": session_id},
+    )
+    assert resp.status_code == 403
+
+    # 2. 清空 Redis 缓存后，User A 加载历史应自动从 MySQL 回填
+    session_store.client.delete(f"session:{session_id}")
+    assert get_cached_history(session_id) is None
+    restored = load_session_history_for_user(session_id, ua_id)
+    assert restored == [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}]
+    assert get_cached_history(session_id) is not None
+
+
+def test_async_redis_and_session_service_roundtrip(autotest_tracker: dict[str, list[str]]) -> None:
+    """验证原生异步 Redis 读写及 aload/apersist 异步会话服务闭环。"""
+    run_id = new_run_id()
+    username = make_test_username(run_id, "async")
+    session_id = make_test_session_id(run_id, "a1")
+    autotest_tracker["usernames"].append(username)
+    autotest_tracker["session_ids"].append(session_id)
+
+    client = TestClient(app)
+    assert client.post("/api/v1/auth/register", json={"username": username, "password": "TestPass123!"}).status_code == 201
+
+    db = SessionLocal()
+    try:
+        user_id = db.query(User).filter(User.username == username).first().id
+    finally:
+        db.close()
+
+    async def _run() -> None:
+        try:
+            await apersist_session_messages(
+                session_id=session_id,
+                user_id=user_id,
+                first_message=make_test_title("异步持久化"),
+                messages=[{"role": "user", "content": "async q"}, {"role": "assistant", "content": "async a"}],
+            )
+            cached = await session_store.aget_history(session_id)
+            assert cached == [{"role": "user", "content": "async q"}, {"role": "assistant", "content": "async a"}]
+
+            # 清空 Redis 后验证异步回源 MySQL
+            await session_store.adelete_session(session_id)
+            assert await session_store.aget_history(session_id) is None
+            restored = await aload_session_history_for_user(session_id, user_id)
+            assert restored == [{"role": "user", "content": "async q"}, {"role": "assistant", "content": "async a"}]
+
+            with pytest.raises(SessionOwnershipError):
+                await aload_session_history_for_user(session_id, user_id + 999999)
+        finally:
+            await session_store.aclose()
+
+    asyncio.run(_run())
+
+
+def test_slow_sync_db_does_not_block_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证同步 MySQL 慢查询卸载到 AnyIO 线程池后，不会阻塞同一事件循环内的异步协程。"""
+    import services.session_service as session_svc
+
+    def _slow_check(session_id: str, user_id: int) -> bool:
+        time.sleep(0.25)
+        return False
+
+    monkeypatch.setattr(session_svc, "_check_session_ownership_sync", _slow_check)
+
+    async def _run() -> float:
+        try:
+            async def _heartbeat() -> float:
+                t0 = time.perf_counter()
+                await asyncio.sleep(0.01)
+                return time.perf_counter() - t0
+
+            slow_task = asyncio.create_task(aload_session_history_for_user("nonexistent-sync-test", 1))
+            await asyncio.sleep(0.02)
+            hb_elapsed = await _heartbeat()
+            res = await slow_task
+            assert res is None
+            return hb_elapsed
+        finally:
+            await session_store.aclose()
+
+    heartbeat_latency = asyncio.run(_run())
+    assert heartbeat_latency < 0.15, f"事件循环疑似被同步 DB 阻塞，心跳耗时 {heartbeat_latency:.3f}s"

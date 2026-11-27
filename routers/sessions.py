@@ -12,7 +12,7 @@ router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 
 
 @router.get("")
-async def get_sessions(
+def get_sessions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -21,7 +21,7 @@ async def get_sessions(
 
 
 @router.get("/{session_id}")
-async def get_session_detail(
+def get_session_detail(
     session_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),

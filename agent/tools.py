@@ -8,6 +8,7 @@ from typing import List
 from db.schema_extractor import schema_extractor
 from db.executor import execute_query
 from rag.retriever import retriever
+from security.sql_validator import PROTECTED_TABLES
 from loguru import logger
 
 
@@ -35,13 +36,20 @@ def list_tables_tool(filter_query: str = None, top_k: int = 5) -> List[str]:
             relevant_tables = retriever.retrieve_related_schemas(
                 filter_query, n_results=top_k
             )
+            relevant_tables = [
+                t for t in relevant_tables if t.lower() not in PROTECTED_TABLES
+            ]
             if relevant_tables:
                 return relevant_tables
             logger.warning("RAG 未返回结果，回退到显示所有表。")
 
-        # 未提供 filter_query 或 RAG 失败时，返回全部表
-        logger.info("未提供检索词，返回数据库全部表名")
-        return schema_extractor.get_all_table_names()
+        # 未提供 filter_query 或 RAG 失败时，返回全部业务表
+        logger.info("未提供检索词，返回数据库全部业务表名")
+        return [
+            t
+            for t in schema_extractor.get_all_table_names()
+            if t.lower() not in PROTECTED_TABLES
+        ]
     except Exception as e:
         logger.error(f"list_tables_tool 错误: {e}")
         return []
@@ -63,6 +71,9 @@ def get_schema_tool(table_names: List[str]) -> str:
     schemas_text = []
     try:
         for table in table_names:
+            if table.strip("`").lower() in PROTECTED_TABLES:
+                schemas_text.append(f"错误: 无权查看受保护的系统表 `{table}` 的结构。")
+                continue
             schema = schema_extractor.get_table_schema(table)
             schemas_text.append(schema.to_text_representation())
         return "\n\n".join(schemas_text)

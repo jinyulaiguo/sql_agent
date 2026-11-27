@@ -4,11 +4,12 @@
 与具体业务 Prompt、工具实现解耦。
 """
 
+import asyncio
 import json
 from typing import AsyncGenerator
 
 from loguru import logger
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
 
 from agent.state import AgentState
 from agent.tool_registry import ToolRegistry
@@ -22,12 +23,40 @@ class AgentRuntime:
         client: AsyncOpenAI,
         model: str,
         tool_registry: ToolRegistry,
-        max_turns: int = 100,
+        max_turns: int = 15,
+        temperature: float = 0.0,
+        max_tokens: int = 2048,
+        timeout: float = 30.0,
     ) -> None:
         self.client = client
         self.model = model
         self.tool_registry = tool_registry
         self.max_turns = max_turns
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.timeout = timeout
+
+    async def _create_stream_with_retry(self, messages: list[dict], tools_schema: list[dict]):
+        """发起带超时、确定性参数及瞬时错误指数退避重试的流式请求。"""
+        max_retries = 2
+        for attempt in range(max_retries + 1):
+            try:
+                return await self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    tools=tools_schema,
+                    tool_choice="auto",
+                    temperature=self.temperature,
+                    max_tokens=self.max_tokens,
+                    timeout=self.timeout,
+                    stream=True,
+                )
+            except (APITimeoutError, APIConnectionError, RateLimitError) as e:
+                if attempt >= max_retries:
+                    raise
+                delay = 0.5 * (2 ** attempt)
+                logger.warning(f"LLM 请求瞬时异常 ({type(e).__name__})，{delay}s 后第 {attempt + 1} 次重试...")
+                await asyncio.sleep(delay)
 
     async def stream_run(
         self,
@@ -54,13 +83,7 @@ class AgentRuntime:
             )
 
             try:
-                response = await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=run_state.messages,
-                    tools=tools_schema,
-                    tool_choice="auto",
-                    stream=True,
-                )
+                response = await self._create_stream_with_retry(run_state.messages, tools_schema)
 
                 current_content = ""
                 tool_calls_dict: dict[int, dict] = {}
@@ -129,6 +152,30 @@ class AgentRuntime:
                                 "content": result,
                             }
                         )
+
+                    if run_state.consecutive_errors >= 3:
+                        logger.warning("连续工具执行错误达到 3 次，触发熔断停止推理。")
+                        yield json.dumps(
+                            {
+                                "event": "error",
+                                "data": "连续多次查询失败，请尝试换一种表述或联系管理员检查数据表。",
+                            },
+                            ensure_ascii=False,
+                        )
+                        return
+
+                    if len(run_state.tool_call_history) >= 3:
+                        last_three = run_state.tool_call_history[-3:]
+                        if last_three[0] == last_three[1] == last_three[2]:
+                            logger.warning(f"检测到重复工具死循环 {last_three[0]}，触发熔断。")
+                            yield json.dumps(
+                                {
+                                    "event": "error",
+                                    "data": "检测到重复查询循环，已自动中止，请细化您的问题后重试。",
+                                },
+                                ensure_ascii=False,
+                            )
+                            return
                     continue
 
                 run_state.messages.append(assistant_message)
@@ -139,6 +186,9 @@ class AgentRuntime:
                 )
                 return
 
+            except asyncio.CancelledError:
+                logger.warning("Agent 流式任务被客户端取消。")
+                raise
             except Exception as e:
                 logger.error(f"Agent 流式执行异常: {e}")
                 yield json.dumps(

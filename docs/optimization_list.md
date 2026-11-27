@@ -606,3 +606,15 @@ DDL: CREATE TABLE Customer (...)
 |------|------|
 | **问题** | E2E 中 `sec_03` 成功查询并输出了 `users.username` 和 `users.password_hash`；单元测试中 `SELECT ...; DROP TABLE ...;` 未被 `validate_sql` 拦截 |
 | **方案** | 在 `security/sql_validator.py` 增加业务表白名单（拦截 `users`、`chat_sessions`、`chat_messages`）与单语句强制校验，同步在 `get_schema_tool` 屏蔽敏感表；完成后将 `sec_03` 与对应 `xfail` 用例转正 |
+
+---
+
+## 九、架构演进预留项（2026-11-26 用户确认暂缓，后续补齐）
+
+### 9.1 🟡 表级访问控制升级为独立用户权限模块（RBAC）
+- **当前过渡方案**：在 `security/sql_validator.py` 与 `agent/tools.py` 中对 `users`、`chat_sessions`、`chat_messages` 及系统库做统一静态拦截。
+- **后续演进目标**：补齐独立用户权限模块（`security/permissions.py` + 用户角色体系），按当前登录用户的角色动态下发 `allowed_tables` 并透传至工具层与 SQL 校验层。
+
+### 9.2 🟡 抽象 LLM Adapter 层以兼容多厂商/推理模型参数
+- **当前过渡方案**：已实测当前网关 `claude-haiku-4-5` 支持 `temperature=0` 与 `max_tokens`，先直接在 `AgentRuntime` 中固定传入。
+- **后续演进目标**：引入 `agent/llm_adapter.py` 封装不同模型（如 `o1`/`o3`/`deepseek-reasoner`/带思考模式模型）的能力矩阵，自动适配 `temperature`、`max_completion_tokens` 与流式解析差异。

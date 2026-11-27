@@ -5,7 +5,7 @@
 
 from sqlalchemy import text
 from db.engine import engine
-from security.sql_validator import validate_sql
+from security.sql_validator import ensure_select_limit, validate_sql
 from exceptions import SQLValidationError, DatabaseExecutionError
 from loguru import logger
 import pandas as pd
@@ -15,18 +15,7 @@ def execute_query(sql_query: str, max_rows: int = 20) -> str:
     """
     安全执行 SQL 查询并返回 Markdown 格式结果。
 
-    流程：sqlglot AST 校验 → 执行 → 截断 → Markdown 格式化
-
-    Args:
-        sql_query: 待执行的 SQL 查询
-        max_rows: 最大返回行数，默认 20
-
-    Returns:
-        str: Markdown 格式的查询结果，或错误/空结果提示
-
-    Note:
-        安全校验失败和执行错误都会返回友好的错误字符串（而非抛异常），
-        因为这些字符串会作为 tool result 回传给 LLM 用于推理纠错。
+    流程：sqlglot AST 校验 → 自动 LIMIT 注入 → 超时保护执行 → 截断 → Markdown 格式化
     """
     # 1. 安全校验
     try:
@@ -34,10 +23,16 @@ def execute_query(sql_query: str, max_rows: int = 20) -> str:
     except SQLValidationError as e:
         return f"错误: {e}"
 
-    # 2. 执行查询
+    safe_sql = ensure_select_limit(sql_query, default_limit=max(max_rows, 50))
+
+    # 2. 执行查询（带 MySQL 语句级超时保护）
     try:
         with engine.connect() as connection:
-            result = connection.execute(text(sql_query))
+            try:
+                connection.execute(text("SET SESSION max_execution_time = 5000"))
+            except Exception:
+                pass
+            result = connection.execute(text(safe_sql))
             rows = result.fetchmany(max_rows)
 
             if not rows:

@@ -15,6 +15,7 @@ from loguru import logger
 from config.logging import setup_logging
 from config.settings import get_settings
 from db.engine import engine
+from db.session_store import session_store
 from routers.auth import router as auth_router
 from routers.chat import router as chat_router
 from routers.sessions import router as sessions_router
@@ -29,8 +30,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await session_store.aclose()
         engine.dispose()
-        logger.info("Text-to-SQL Agent API 已关闭，数据库连接池已释放")
+        logger.info("Text-to-SQL Agent API 已关闭，数据库连接池与异步 Redis 客户端已释放")
 
 
 app = FastAPI(title="Text-to-SQL Agent API", version="2.0.0", lifespan=lifespan)
@@ -59,7 +61,7 @@ app.include_router(chat_router)
 
 
 @app.get("/health")
-def health_check():
+async def health_check():
     """健康检查接口"""
     return {"status": "ok"}
 

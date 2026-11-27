@@ -11,7 +11,11 @@ from agent.base_agent import agent
 from db.models import User
 from schemas.api import ChatRequest
 from security.auth import get_current_user
-from services.session_service import get_cached_history, persist_session_messages
+from services.session_service import (
+    SessionOwnershipError,
+    aload_session_history_for_user,
+    apersist_session_messages,
+)
 
 router = APIRouter(tags=["chat"])
 
@@ -32,7 +36,10 @@ async def chat_endpoint(
 
     history = None
     if request.session_id:
-        history = get_cached_history(session_id)
+        try:
+            history = await aload_session_history_for_user(session_id, current_user.id)
+        except SessionOwnershipError:
+            raise HTTPException(status_code=403, detail="无权访问该会话")
         if history:
             logger.info(f"加载会话历史 [{session_id}]，共 {len(history)} 条消息")
 
@@ -57,7 +64,7 @@ async def chat_endpoint(
             yield 'data: {"event": "error", "data": "系统内部错误"}\n\n'
 
         if messages:
-            persist_session_messages(
+            await apersist_session_messages(
                 session_id=session_id,
                 user_id=current_user.id,
                 first_message=request.message,

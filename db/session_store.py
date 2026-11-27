@@ -3,23 +3,53 @@
 管理多轮对话的会话历史，支持压缩存储和 TTL 自动过期。
 """
 
+import asyncio
 import json
+from weakref import WeakKeyDictionary
+
 import redis
+import redis.asyncio as aioredis
 from config.settings import get_settings
 from loguru import logger
 
 
 class SessionStore:
-    """基于 Redis 的会话历史存储"""
+    """基于 Redis 的会话历史存储（支持同步与原生异步）"""
 
     def __init__(self):
         settings = get_settings()
+        self.redis_url = settings.redis_url
         self.client = redis.from_url(
-            settings.redis_url,
+            self.redis_url,
             decode_responses=True,
+        )
+        self._async_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, aioredis.Redis] = (
+            WeakKeyDictionary()
         )
         self.ttl = settings.session_ttl
         self.max_rounds = settings.max_history_rounds
+
+    def _get_async_client(self) -> aioredis.Redis:
+        """获取绑定到当前运行事件循环的异步 Redis 客户端，避免跨 loop 复用报错。"""
+        loop = asyncio.get_running_loop()
+        client = self._async_clients.get(loop)
+        if client is None:
+            client = aioredis.from_url(
+                self.redis_url,
+                decode_responses=True,
+            )
+            self._async_clients[loop] = client
+        return client
+
+    async def aclose(self) -> None:
+        """关闭当前事件循环关联的异步 Redis 客户端连接池。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        client = self._async_clients.pop(loop, None)
+        if client is not None:
+            await client.aclose()
 
     def _key(self, session_id: str) -> str:
         return f"session:{session_id}"
@@ -105,6 +135,37 @@ class SessionStore:
             self.client.delete(self._key(session_id))
         except Exception as e:
             logger.error(f"删除会话失败 [{session_id}]: {e}")
+
+    async def aget_history(self, session_id: str) -> list[dict] | None:
+        """异步获取会话历史。"""
+        try:
+            data = await self._get_async_client().get(self._key(session_id))
+            if data:
+                return json.loads(data)
+            return None
+        except Exception as e:
+            logger.error(f"异步读取会话历史失败 [{session_id}]: {e}")
+            return None
+
+    async def asave_history(self, session_id: str, messages: list[dict]) -> None:
+        """异步保存压缩后的会话历史到 Redis（带 TTL）。"""
+        try:
+            compressed = self._compress(messages)
+            await self._get_async_client().setex(
+                self._key(session_id),
+                self.ttl,
+                json.dumps(compressed, ensure_ascii=False),
+            )
+            logger.debug(f"会话历史已异步保存 [{session_id}]，共 {len(compressed)} 条消息")
+        except Exception as e:
+            logger.error(f"异步保存会话历史失败 [{session_id}]: {e}")
+
+    async def adelete_session(self, session_id: str) -> None:
+        """异步删除指定会话。"""
+        try:
+            await self._get_async_client().delete(self._key(session_id))
+        except Exception as e:
+            logger.error(f"异步删除会话失败 [{session_id}]: {e}")
 
 
 # 模块级单例

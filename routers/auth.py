@@ -18,7 +18,7 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
-async def register(user_in: UserRegister, db: Session = Depends(get_db)):
+def register(user_in: UserRegister, db: Session = Depends(get_db)):
     """用户注册"""
     try:
         new_user = register_user(db, user_in.username, user_in.password)
@@ -28,7 +28,7 @@ async def register(user_in: UserRegister, db: Session = Depends(get_db)):
 
 
 @router.post("/login", response_model=Token)
-async def login(user_in: UserLogin, db: Session = Depends(get_db)):
+def login(user_in: UserLogin, db: Session = Depends(get_db)):
     """用户登录并返回 JWT"""
     try:
         access_token = authenticate_user(db, user_in.username, user_in.password)
