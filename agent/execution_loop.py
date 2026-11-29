@@ -85,37 +85,39 @@ class QueryExecutionLoop:
 
     @staticmethod
     def build_contract_prompt(intent: IntentSpec) -> str:
-        """将冻结的 IntentSpec 转化为 Loop 2 执行指令（严禁篡改业务口径）。"""
-        lines = [intent.rewritten_query or intent.original_question]
+        """将权威口径与参考上下文通过 XML 标签物理隔离，避免与不可信用户输入混淆。"""
+        context_parts: list[str] = []
         if intent.schema_candidates:
-            lines.append(f"[系统提示：候选相关表参考: {', '.join(intent.schema_candidates)}]")
+            context_parts.append(
+                f"  <candidate_tables>{', '.join(intent.schema_candidates)}</candidate_tables>"
+            )
         if intent.rag_query:
-            lines.append(
-                f"[系统提示：如需再次调用 list_tables_tool，建议优先使用标准检索词: {intent.rag_query}]"
+            context_parts.append(
+                f"  <rag_query hint=\"如需再次调用 list_tables_tool 可优先使用\">{intent.rag_query}</rag_query>"
             )
         if intent.business_definitions:
             defs_text = "; ".join(
                 f"{d.get('name')}={d.get('formula')} ({d.get('description', '')})"
                 for d in intent.business_definitions
             )
-            lines.append(f"[系统提示：已匹配的权威业务指标口径（必须严格遵守）: {defs_text}]")
-        if intent.metrics or intent.dimensions or intent.filters or intent.time_range:
-            contract_summary = json.dumps(
-                {
-                    "metrics": intent.metrics,
-                    "dimensions": intent.dimensions,
-                    "filters": intent.filters,
-                    "time_range": intent.time_range,
-                },
-                ensure_ascii=False,
+            context_parts.append(
+                f"  <business_metrics rule=\"权威计算口径，必须严格遵守\">{defs_text}</business_metrics>"
             )
-            lines.append(f"[系统提示：冻结意图要素契约（禁止擅自替换指标）: {contract_summary}]")
         if intent.assumed_scope:
-            lines.append(f"[系统提示：按默认业务口径处理: {intent.assumed_scope}]")
-        lines.append(
-            "[系统提示：若发现当前授权表确实缺乏支撑上述指标的字段，请直接如实告知能力缺口，切勿编造或替换为其他无关指标。]"
+            context_parts.append(
+                f"  <assumed_scope rule=\"按此默认业务口径统计，并在最终回答中显式告知用户\">{intent.assumed_scope}</assumed_scope>"
+            )
+        context_parts.append(
+            "  <execution_rules>若当前授权表确实缺乏支撑目标指标的字段，请直接如实告知能力缺口，切勿编造或替换为无关指标。</execution_rules>"
         )
-        return "\n".join(lines)
+
+        question = intent.rewritten_query or intent.original_question
+        return (
+            "<system_context>\n"
+            + "\n".join(context_parts)
+            + "\n</system_context>\n"
+            f"<user_question>\n{question}\n</user_question>"
+        )
 
     @staticmethod
     def diagnose_error(

@@ -222,9 +222,6 @@ class IntentRouter:
             '"rag_query": "<去口语化的规范RAG检索词>", '
             '"assumed_scope": "<仅C2填写默认口径说明，否则空串>", '
             '"clarify_options": ["<仅A3填写选项>"], '
-            '"metrics": ["<指标名>"], "dimensions": ["<维度名>"], '
-            '"filters": [{"field": "<字段/概念>", "op": "=", "value": "<值>"}], '
-            '"time_range": null, '
             '"needs_full_data": false, "required_columns": [], "reason_code": "<简短英文原因>"}'
         )
 

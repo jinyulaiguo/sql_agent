@@ -13,10 +13,5 @@
         "question": "列出购买金额最高的 3 位客户",
         "sql": "SELECT c.FirstName, c.LastName, SUM(i.Total) AS TotalSpent FROM Customer c JOIN Invoice i ON c.CustomerId = i.CustomerId GROUP BY c.CustomerId, c.FirstName, c.LastName ORDER BY TotalSpent DESC LIMIT 3",
         "thought": "这是一个聚合查询。需要关联 Customer 和 Invoice 表，对每个用户的 Invoice Total 求和，然后降序排列取前3。"
-    },
-    {
-        "question": "查询数据量最多的 5 张表",
-        "sql": "SELECT TABLE_NAME, TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = (SELECT DATABASE()) ORDER BY TABLE_ROWS DESC LIMIT 5",
-        "thought": "这是一个元数据统计问题。与其盲目调用 RAG 工具，不如直接查询 information_schema.TABLES 获取真实的表行数记录，这样最准确且高效。"
     }
 ]

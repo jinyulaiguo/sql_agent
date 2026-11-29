@@ -43,13 +43,17 @@ class ContextBuilder:
         prompt = self.base_system_prompt
 
         if self.few_shot_examples:
-            examples_text = "\n\n参考示例 (Few-shot Examples):\n"
+            examples_text = (
+                "\n\n参考示例 (Few-shot Examples):\n"
+                "<reference_sql_examples note=\"仅参考 SQL 关联与聚合写法，实际查询前仍须先调用 get_schema_tool 确认表结构\">\n"
+            )
             for ex in self.few_shot_examples[:2]:
                 examples_text += (
                     f"Q: {ex['question']}\n"
-                    f"SQL: {ex['sql']}\n"
-                    f"Thought: {ex['thought']}\n\n"
+                    f"<thought>{ex['thought']}</thought>\n"
+                    f"参考SQL: {ex['sql']}\n\n"
                 )
+            examples_text += "</reference_sql_examples>\n"
             prompt += examples_text
 
         return prompt

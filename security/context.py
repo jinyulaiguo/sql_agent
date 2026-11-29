@@ -72,6 +72,7 @@ class ActiveResultMeta:
     row_count: int
     is_truncated: bool
     preview_markdown: str = ""
+    source_query: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +80,7 @@ class ActiveResultMeta:
             "row_count": self.row_count,
             "is_truncated": self.is_truncated,
             "preview_markdown": self.preview_markdown,
+            "source_query": self.source_query,
         }
 
     @classmethod
@@ -93,6 +95,7 @@ class ActiveResultMeta:
             row_count=int(data.get("row_count", 0)),
             is_truncated=bool(data.get("is_truncated", False)),
             preview_markdown=str(data.get("preview_markdown", "")),
+            source_query=str(data.get("source_query", "")),
         )
 
 

@@ -229,3 +229,62 @@ async def test_loop2_same_error_circuit_breaker():
     assert outcomes[0].status == ExecutionStatus.SCHEMA_NOT_FOUND
     assert len(outcomes[0].trace_summary) == 2
     assert any(ev.get("event") == "error" for ev in events)
+
+
+@pytest.mark.anyio
+async def test_prompt_engineering_p0_p1_hardening():
+    """验证 P0/P1 提示词重构：白名单、CoT 对齐、XML 隔离与分支 B 截断诚实性。"""
+    # 1. Prompt 3：无内部表黑名单，且 <thought> 位于 参考SQL 之前
+    sys_prompt = ContextBuilder().construct_system_prompt()
+    for forbidden_name in ("users", "chat_sessions", "chat_messages", "information_schema"):
+        assert forbidden_name not in sys_prompt
+    assert sys_prompt.index("<thought>") < sys_prompt.index("参考SQL:")
+
+    # 2. Prompt 4：XML 标签物理隔离，且仅锁权威指标公式而非弱模型猜测要素
+    contract_prompt = QueryExecutionLoop.build_contract_prompt(
+        IntentSpec(
+            original_question="查去年销售额",
+            rewritten_query="查询2025年销售额",
+            rag_query="销售 Invoice Total",
+            metrics=["销售额"],
+            business_definitions=[{"name": "销售额", "formula": "SUM(Invoice.Total)", "description": "实付总额"}],
+            schema_candidates=["Invoice"],
+            assumed_scope="默认统计已完成订单",
+        )
+    )
+    assert "<system_context>" in contract_prompt
+    assert "<user_question>\n查询2025年销售额\n</user_question>" in contract_prompt
+    assert "冻结意图要素契约" not in contract_prompt
+    assert "<business_metrics" in contract_prompt
+
+    # 3. Prompt 2：is_truncated=True 时诚实声明样本并附带上一轮原问题
+    agent = TextToSQLAgent()
+    captured_prompts: list[str] = []
+
+    async def _fake_b_create(**kwargs):
+        captured_prompts.append(kwargs["messages"][0]["content"])
+        return _make_fake_completion("基于当前样本的解读。")
+
+    agent.client.chat.completions.create = AsyncMock(side_effect=_fake_b_create)
+    from agent.intent_router import IntentDecision, IntentRoute
+    from security.context import ActiveResultMeta
+
+    _events = [
+        json.loads(raw)
+        async for raw in agent._stream_branch_b_reprocess(
+            decision=IntentDecision(route=IntentRoute.REPROCESS_B, rewritten_query="解释第一行"),
+            active_result=ActiveResultMeta(
+                columns=("Name", "Total"),
+                row_count=20,
+                is_truncated=True,
+                preview_markdown="| Name | Total |\n| A | 100 |",
+                source_query="查询客户消费金额",
+            ),
+            history=[],
+            raw_user_query="解释第一行",
+        )
+    ]
+    assert len(captured_prompts) == 1
+    assert "样本" in captured_prompts[0] and "已被截断" in captured_prompts[0]
+    assert "完整查询结果" not in captured_prompts[0]
+    assert "查询客户消费金额" in captured_prompts[0]

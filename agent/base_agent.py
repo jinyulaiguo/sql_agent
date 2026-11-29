@@ -37,6 +37,7 @@ from security.context import (
     clear_pending_intent,
     get_incoming_active_result,
     get_incoming_pending_intent,
+    get_recorded_active_result,
     record_active_result,
     record_pending_intent,
 )
@@ -173,15 +174,32 @@ class TextToSQLAgent:
         history: Optional[list[dict]],
         raw_user_query: str,
     ) -> AsyncGenerator[str, None]:
-        """分支 B：基于上一轮全量未截断结果做纯文本再加工（不重查数据库）。"""
+        """分支 B：基于上一轮查询结果做纯文本再加工（严格诚实声明是否截断）。"""
         yield json.dumps(
             {"event": "thought", "data": "基于上一轮查询结果进行分析..."},
             ensure_ascii=False,
         )
+        if active_result.is_truncated:
+            data_header = (
+                f"【上一轮查询结果样本（注意：仅展示前 {active_result.row_count} 行，完整结果已被截断）】"
+            )
+            truncation_rule = (
+                "由于结果已被截断，严禁基于此样本做全局总计、全局平均值或全量排名断言；"
+                "仅可针对当前可见样本做解释或趋势观察，并在回答中明确提示用户“当前仅基于部分样本分析”。"
+            )
+        else:
+            data_header = f"【上一轮完整查询结果（共 {active_result.row_count} 行，未截断）】"
+            truncation_rule = "请仅根据上述完整结果回答追问，禁止编造表中不存在的数据。"
+
+        source_block = (
+            f"【上一轮原始问题】\n{active_result.source_query}\n\n"
+            if active_result.source_query
+            else ""
+        )
         prompt = (
-            "你是一个专业的数据分析师。请仅根据下面提供的【上一轮完整查询结果】，"
-            "回答用户的追问（如解读、原因分析、排序或总结），禁止编造表中不存在的数据。\n\n"
-            f"【上一轮查询结果 (共 {active_result.row_count} 行)】\n"
+            f"你是一个专业的数据分析师。{truncation_rule}\n\n"
+            f"{source_block}"
+            f"{data_header}\n"
             f"{active_result.preview_markdown}\n\n"
             f"【用户追问】\n{decision.rewritten_query or raw_user_query}"
         )
@@ -450,6 +468,17 @@ class TextToSQLAgent:
                         except Exception:
                             pass
                     yield raw_event
+                latest_meta = get_recorded_active_result()
+                if latest_meta is not None and not latest_meta.source_query:
+                    record_active_result(
+                        ActiveResultMeta(
+                            columns=latest_meta.columns,
+                            row_count=latest_meta.row_count,
+                            is_truncated=latest_meta.is_truncated,
+                            preview_markdown=latest_meta.preview_markdown,
+                            source_query=ctx.intent_spec.rewritten_query or ctx.user_query,
+                        )
+                    )
                 ctx.node = WorkflowNode.END
                 continue
 
