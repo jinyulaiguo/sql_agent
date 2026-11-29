@@ -108,7 +108,7 @@ class QueryExecutionLoop:
                 f"  <assumed_scope rule=\"按此默认业务口径统计，并在最终回答中显式告知用户\">{intent.assumed_scope}</assumed_scope>"
             )
         context_parts.append(
-            "  <execution_rules>若当前授权表确实缺乏支撑目标指标的字段，请直接如实告知能力缺口，切勿编造或替换为无关指标。</execution_rules>"
+            "  <execution_rules>若当前授权表确实缺乏支撑目标指标的字段或查询无结果，请直接如实告知能力缺口或无匹配数据，严禁编造数值、口算或替换为无关指标。</execution_rules>"
         )
 
         question = intent.rewritten_query or intent.original_question

@@ -234,11 +234,13 @@ async def test_loop2_same_error_circuit_breaker():
 @pytest.mark.anyio
 async def test_prompt_engineering_p0_p1_hardening():
     """验证 P0/P1 提示词重构：白名单、CoT 对齐、XML 隔离与分支 B 截断诚实性。"""
-    # 1. Prompt 3：无内部表黑名单，且 <thought> 位于 参考SQL 之前
+    # 1. Prompt 3：无内部表黑名单、无双重思考强制标签，且思路位于 参考SQL 之前
     sys_prompt = ContextBuilder().construct_system_prompt()
     for forbidden_name in ("users", "chat_sessions", "chat_messages", "information_schema"):
         assert forbidden_name not in sys_prompt
-    assert sys_prompt.index("<thought>") < sys_prompt.index("参考SQL:")
+    for forbidden_tag in ("<thought>", "<plan>", "<plan_update>"):
+        assert forbidden_tag not in sys_prompt
+    assert sys_prompt.index("思路:") < sys_prompt.index("参考SQL:")
 
     # 2. Prompt 4：XML 标签物理隔离，且仅锁权威指标公式而非弱模型猜测要素
     contract_prompt = QueryExecutionLoop.build_contract_prompt(

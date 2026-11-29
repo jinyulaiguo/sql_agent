@@ -50,7 +50,7 @@ class ContextBuilder:
             for ex in self.few_shot_examples[:2]:
                 examples_text += (
                     f"Q: {ex['question']}\n"
-                    f"<thought>{ex['thought']}</thought>\n"
+                    f"思路: {ex['thought']}\n"
                     f"参考SQL: {ex['sql']}\n\n"
                 )
             examples_text += "</reference_sql_examples>\n"
