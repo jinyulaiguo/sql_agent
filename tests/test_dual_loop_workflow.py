@@ -290,3 +290,73 @@ async def test_prompt_engineering_p0_p1_hardening():
     assert "样本" in captured_prompts[0] and "已被截断" in captured_prompts[0]
     assert "完整查询结果" not in captured_prompts[0]
     assert "查询客户消费金额" in captured_prompts[0]
+
+
+@pytest.mark.anyio
+async def test_loop2_discards_tool_turn_preamble_content():
+    """验证模型在 tool_calls 轮次吐出的过渡旁白会被撤回，且不写入消息历史。"""
+    registry = ToolRegistry()
+    from agent.base_agent import ExecuteSQLArgs
+
+    registry.register("execute_sql_tool", "exec", ExecuteSQLArgs, lambda sql_query: "| cnt |\n| 5 |")
+
+    call_idx = 0
+
+    async def _fake_create(**kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            chunks = [
+                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="I'll run the query now.", tool_calls=None))]),
+                SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(
+                                content=None,
+                                tool_calls=[
+                                    SimpleNamespace(
+                                        index=0,
+                                        id="call_1",
+                                        function=SimpleNamespace(
+                                            name="execute_sql_tool",
+                                            arguments='{"sql_query": "SELECT 5 AS cnt"}',
+                                        ),
+                                    )
+                                ],
+                            )
+                        )
+                    ]
+                ),
+            ]
+        else:
+            chunks = [
+                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="共有 5 条记录。", tool_calls=None))]),
+            ]
+
+        async def _gen():
+            for c in chunks:
+                yield c
+
+        return _gen()
+
+    fake_client = MagicMock()
+    fake_client.chat.completions.create = AsyncMock(side_effect=_fake_create)
+    runtime = AgentRuntime(client=fake_client, model="test-model", tool_registry=registry)
+    loop2 = QueryExecutionLoop(runtime=runtime, context_builder=ContextBuilder())
+
+    events = [
+        json.loads(raw)
+        async for raw in loop2.stream_execute(
+            intent=IntentSpec(original_question="统计数量", rewritten_query="统计数量", confirmed=True),
+        )
+    ]
+
+    assert any(ev.get("event") == "discard_turn_content" for ev in events)
+    tool_turn_msg = next(
+        ev["data"]
+        for ev in events
+        if ev.get("event") == "message_append" and ev["data"].get("tool_calls")
+    )
+    assert tool_turn_msg["content"] is None
+    final_msgs = next(ev["data"] for ev in events if ev.get("event") == "final_messages")
+    assert final_msgs[-1]["content"] == "共有 5 条记录。"

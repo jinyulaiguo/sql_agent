@@ -1,5 +1,6 @@
 """对话流式接口路由"""
 
+from datetime import datetime
 import json
 import uuid
 
@@ -139,7 +140,11 @@ async def chat_endpoint(
                     elif act == "clear":
                         await session_store.aclear_pending_intent(session_id)
 
-                yield 'data: {"event": "done"}\n\n'
+                done_payload = {
+                    "event": "done",
+                    "ts": datetime.now().isoformat(timespec="seconds"),
+                }
+                yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
             finally:
                 await session_store.arelease_session_lock(session_id, lock_token)
 

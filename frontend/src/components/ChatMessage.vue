@@ -12,7 +12,26 @@ const props = defineProps({
   content: {
     type: String,
     required: true
+  },
+  createdAt: {
+    type: String,
+    default: ''
   }
+})
+
+const formattedTime = computed(() => {
+  if (!props.createdAt) return ''
+  const date = new Date(props.createdAt)
+  if (Number.isNaN(date.getTime())) return ''
+  const now = new Date()
+  const isToday =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  const pad = (n) => String(n).padStart(2, '0')
+  const timePart = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  if (isToday) return timePart
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 })
 
 // 控制思考过程的展开状态
@@ -146,6 +165,8 @@ const getThoughtLabel = (type) => {
           </div>
         </div>
       </div>
+
+      <div v-if="formattedTime" class="message-time">{{ formattedTime }}</div>
     </div>
   </div>
 </template>
@@ -216,6 +237,18 @@ const getThoughtLabel = (type) => {
   background-color: #fce8e6;
   color: #c5221f;
   border: 1px solid #fad2cf;
+}
+
+.message-time {
+  font-size: 0.72rem;
+  color: #8c9196;
+  margin-top: 4px;
+  padding: 0 2px;
+  user-select: none;
+}
+
+.message-row.user .message-time {
+  text-align: right;
 }
 
 /* 思考过程外观 */

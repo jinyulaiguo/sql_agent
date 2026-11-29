@@ -44,10 +44,14 @@ const loadSession = async (sid) => {
         if (m.role === 'system') return
         
         if (m.role === 'user') {
-          mergedMessages.push({ role: 'user', content: m.content })
+          mergedMessages.push({ role: 'user', content: m.content, createdAt: m.created_at || '' })
           lastAgentMsg = null
         } else {
           // assistant, tool 等中间角色统一映射为 agent
+          // 跳过带有 tool_calls 的中间过渡旁白（如英文 preamble），仅保留工具块与最终回复
+          if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+            return
+          }
           let content = m.content || ''
           // 如果是工具输出，包裹在 thought 标签中以便折叠
           if (m.role === 'tool') {
@@ -56,8 +60,9 @@ const loadSession = async (sid) => {
           
           if (lastAgentMsg) {
             lastAgentMsg.content += content
+            if (m.created_at) lastAgentMsg.createdAt = m.created_at
           } else {
-            lastAgentMsg = { role: 'agent', content: content }
+            lastAgentMsg = { role: 'agent', content: content, createdAt: m.created_at || '' }
             mergedMessages.push(lastAgentMsg)
           }
         }
@@ -79,13 +84,13 @@ const sendMessage = async () => {
   if (!content || isLoading.value) return
 
   // 1. 添加用户提问
-  messages.value.push({ role: 'user', content })
+  messages.value.push({ role: 'user', content, createdAt: new Date().toISOString() })
   inputMessage.value = ''
   isLoading.value = true
   scrollToBottom()
 
   // 2. 预先添加一个空的 agent 气泡，用于容纳流式输出
-  const agentMessage = { role: 'agent', content: '' }
+  const agentMessage = { role: 'agent', content: '', createdAt: '' }
   messages.value.push(agentMessage)
 
   try {
@@ -111,6 +116,7 @@ const sendMessage = async () => {
     const reader = response.body.getReader()
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
+    let committedContent = ''
 
     while (true) {
       const { done, value } = await reader.read()
@@ -139,16 +145,21 @@ const sendMessage = async () => {
               // 追加正常回复或思维链内容到当前气泡
               messages.value[lastIdx].content += dataObj.data
               scrollToBottom()
+            } else if (dataObj.event === 'discard_turn_content') {
+              // 本轮最终发起了 tool_calls，撤回该轮误吐出的过渡旁白
+              messages.value[lastIdx].content = committedContent
             } else if (dataObj.event === 'tool') {
               // 工具调用的中间状态，包裹在 <thought> 标签中
               // 这样 ChatMessage.vue 可以统一识别并放入折叠框
               messages.value[lastIdx].content += `\n<thought>🔧 ${dataObj.data}...</thought>\n`
+              committedContent = messages.value[lastIdx].content
               scrollToBottom()
             } else if (dataObj.event === 'error') {
               messages.value[lastIdx].content += `\n**[Error]** ${dataObj.data}`
               scrollToBottom()
             } else if (dataObj.event === 'done') {
-              // 流结束
+              // 流结束：记录服务端生成时间戳
+              messages.value[lastIdx].createdAt = dataObj.ts || new Date().toISOString()
               break
             }
           } catch (e) {
@@ -164,7 +175,14 @@ const sendMessage = async () => {
     } else {
        agentMessage.content += `\n\n*(网络连接中断: ${error.message})*`
     }
+    if (!agentMessage.createdAt) {
+       agentMessage.createdAt = new Date().toISOString()
+    }
   } finally {
+    const lastIdx = messages.value.length - 1
+    if (lastIdx >= 0 && messages.value[lastIdx].role === 'agent' && !messages.value[lastIdx].createdAt) {
+      messages.value[lastIdx].createdAt = new Date().toISOString()
+    }
     isLoading.value = false
     scrollToBottom()
     emit('message-sent') // 通知父组件刷新侧边栏列表
@@ -180,7 +198,8 @@ const sendMessage = async () => {
         v-for="(msg, index) in messages" 
         :key="index" 
         :role="msg.role" 
-        :content="msg.content" 
+        :content="msg.content"
+        :created-at="msg.createdAt || ''"
       />
     </div>
 

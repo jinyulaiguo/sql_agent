@@ -163,10 +163,11 @@ class AgentRuntime:
                     logger.info(f"LLM 文本输出: {preview}")
 
                 if tool_calls_dict:
+                    if current_content:
+                        yield json.dumps({"event": "discard_turn_content"}, ensure_ascii=False)
                     tool_calls = list(tool_calls_dict.values())
                     assistant_message["tool_calls"] = tool_calls
-                    if not current_content:
-                        assistant_message["content"] = None
+                    assistant_message["content"] = None
                     run_state.messages.append(assistant_message)
                     yield json.dumps(
                         {"event": "message_append", "data": assistant_message},
