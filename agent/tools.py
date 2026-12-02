@@ -5,6 +5,9 @@
 """
 
 from typing import List
+from agent.tracing import get_current_trace_session_id
+from config.settings import get_settings
+from db.message_log_store import message_log_store
 from db.schema_extractor import get_schema_extractor
 from db.executor import execute_query
 from rag.retriever import get_retriever
@@ -119,3 +122,56 @@ def execute_sql_tool(sql_query: str) -> str:
     """
     logger.info(f"执行 SQL: {sql_query[:100]}...")
     return execute_query(sql_query)
+
+
+def read_history_tool_result_tool(tool_call_id: str, offset: int = 0) -> str:
+    """
+    从当前会话的全量 JSONL 记录中，按 tool_call_id 按需读取历史工具执行的完整结果。
+    仅在历史工作记忆 <working_memory_tools> 表明此前执行成功（status=ok）且未过期时使用。
+    若结果已超过有效时效，系统将拒绝返回旧数据并提示你重新执行 SQL 查询。
+
+    Args:
+        tool_call_id: 历史工作记忆中记录的 tool_call_id（如 'call_abc123'）
+        offset: 可选，字符偏移量（当全量结果超长被分段时用于续读）
+
+    Returns:
+        str: 历史工具结果分片，或过期重查提示
+    """
+    session_id = get_current_trace_session_id()
+    if not session_id:
+        return "错误: 当前未绑定会话上下文，无法读取历史工具结果，请直接执行 SQL 查询。"
+
+    ttl_seconds = get_settings().history_result_ttl_seconds
+    res = message_log_store.get_tool_result(
+        session_id=session_id,
+        tool_call_id=(tool_call_id or "").strip(),
+        offset=offset,
+        max_chars=8000,
+        ttl_seconds=ttl_seconds,
+    )
+    if not res.get("found"):
+        return f"错误: 在当前会话历史中未找到 tool_call_id={tool_call_id!r} 的执行记录。"
+
+    if res.get("expired"):
+        age_min = round(float(res.get("age_seconds", 0.0)) / 60.0, 1)
+        ttl_min = round(ttl_seconds / 60.0, 1)
+        ref_args = res.get("arguments") or ""
+        return (
+            f"提示: 该历史查询结果已超过有效时效（已过去 {age_min} 分钟，有效上限 {ttl_min} 分钟），"
+            f"历史数据可能已过期，请使用 execute_sql_tool 重新查询最新数据。"
+            + (f"\n历史参考工具={res.get('tool_name')}，参考参数={ref_args}" if ref_args else "")
+        )
+
+    content = res.get("content") or ""
+    next_offset = res.get("next_offset")
+    total_chars = res.get("total_chars", len(content))
+    header = (
+        f"[历史工具结果 tool_call_id={res['tool_call_id']} | 工具={res.get('tool_name')} "
+        f"| 总长度={total_chars} 字符 | offset={res.get('offset', 0)}]"
+    )
+    footer = (
+        f"\n\n... [尚有后续内容，可传入 offset={next_offset} 继续读取]"
+        if next_offset is not None
+        else ""
+    )
+    return f"{header}\n{content}{footer}"

@@ -131,6 +131,88 @@ class MessageLogStore:
         """异步卸载到 AnyIO 线程池读取磁盘消息。"""
         return await anyio.to_thread.run_sync(self.read_messages, session_id, roles)
 
+    def get_tool_result(
+        self,
+        session_id: str,
+        tool_call_id: str,
+        *,
+        offset: int = 0,
+        max_chars: int = 8000,
+        ttl_seconds: int = 1800,
+        now: datetime | None = None,
+    ) -> dict:
+        """
+        从全量 JSONL 中按 tool_call_id 精准检索历史工具结果，并校验有效时效。
+        已过期时拒绝返回旧数据体，仅保留工具名与原始参数供 LLM 重新决策查询。
+        """
+        messages = self.read_messages(session_id)
+        tool_name = ""
+        arguments = ""
+        tool_msg: dict | None = None
+
+        for msg in messages:
+            if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                for tc in msg["tool_calls"]:
+                    if isinstance(tc, dict) and tc.get("id") == tool_call_id:
+                        fn = tc.get("function") or {}
+                        tool_name = str(fn.get("name") or "")
+                        arguments = str(fn.get("arguments") or "")
+            elif msg.get("role") == "tool" and msg.get("tool_call_id") == tool_call_id:
+                tool_msg = msg
+                if not tool_name:
+                    tool_name = str(msg.get("name") or "")
+
+        if tool_msg is None:
+            return {
+                "found": False,
+                "expired": False,
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+            }
+
+        ts_str = str(tool_msg.get("ts") or "")
+        age_seconds = 0.0
+        expired = False
+        if ttl_seconds > 0 and ts_str:
+            try:
+                msg_dt = datetime.fromisoformat(ts_str)
+                ref_now = now or datetime.now()
+                age_seconds = max(0.0, (ref_now - msg_dt).total_seconds())
+                expired = age_seconds > ttl_seconds
+            except ValueError:
+                expired = False
+
+        if expired:
+            return {
+                "found": True,
+                "expired": True,
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+                "ts": ts_str,
+                "age_seconds": round(age_seconds, 1),
+            }
+
+        full_content = str(tool_msg.get("content") or "")
+        safe_offset = max(0, int(offset))
+        safe_max = max(200, int(max_chars))
+        sliced = full_content[safe_offset : safe_offset + safe_max]
+        next_offset = safe_offset + len(sliced)
+        return {
+            "found": True,
+            "expired": False,
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "arguments": arguments,
+            "ts": ts_str,
+            "age_seconds": round(age_seconds, 1),
+            "content": sliced,
+            "total_chars": len(full_content),
+            "offset": safe_offset,
+            "next_offset": next_offset if next_offset < len(full_content) else None,
+        }
+
     def exists(self, session_id: str) -> bool:
         """判断会话日志文件是否存在。"""
         try:

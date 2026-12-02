@@ -38,7 +38,12 @@ from agent.intent_router import (
 )
 from agent.runtime import AgentRuntime
 from agent.tool_registry import ToolRegistry
-from agent.tools import execute_sql_tool, get_schema_tool, list_tables_tool
+from agent.tools import (
+    execute_sql_tool,
+    get_schema_tool,
+    list_tables_tool,
+    read_history_tool_result_tool,
+)
 from config.settings import get_settings
 from rag.retriever import get_retriever
 from security.context import (
@@ -78,6 +83,17 @@ class ExecuteSQLArgs(BaseModel):
     )
 
 
+class ReadHistoryToolResultArgs(BaseModel):
+    tool_call_id: str = Field(
+        ...,
+        description="The tool_call_id recorded in <working_memory_tools>.",
+    )
+    offset: int = Field(
+        default=0,
+        description="Optional character offset for paginated reading.",
+    )
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """构建 Text-to-SQL 默认工具注册表。"""
     registry = ToolRegistry()
@@ -102,6 +118,12 @@ def build_default_tool_registry() -> ToolRegistry:
         description="Execute a SELECT SQL query.",
         args_schema=ExecuteSQLArgs,
         func=execute_sql_tool,
+    )
+    registry.register(
+        name="read_history_tool_result_tool",
+        description="Read full historical tool output from session logs by tool_call_id when status=ok and not expired.",
+        args_schema=ReadHistoryToolResultArgs,
+        func=read_history_tool_result_tool,
     )
     return registry
 

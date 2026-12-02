@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Iterator, Mapping
 
@@ -73,6 +74,18 @@ class ActiveResultMeta:
     is_truncated: bool
     preview_markdown: str = ""
     source_query: str = ""
+    created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+
+    def is_expired(self, ttl_seconds: int, now: datetime | None = None) -> bool:
+        """判断缓存结果是否已超过历史结果有效时效（ttl<=0 永不过期）。"""
+        if ttl_seconds <= 0 or not self.created_at:
+            return False
+        try:
+            created_dt = datetime.fromisoformat(self.created_at)
+        except ValueError:
+            return False
+        ref_now = now or datetime.now()
+        return (ref_now - created_dt).total_seconds() > ttl_seconds
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +94,7 @@ class ActiveResultMeta:
             "is_truncated": self.is_truncated,
             "preview_markdown": self.preview_markdown,
             "source_query": self.source_query,
+            "created_at": self.created_at,
         }
 
     @classmethod
@@ -96,6 +110,7 @@ class ActiveResultMeta:
             is_truncated=bool(data.get("is_truncated", False)),
             preview_markdown=str(data.get("preview_markdown", "")),
             source_query=str(data.get("source_query", "")),
+            created_at=str(data.get("created_at") or ""),
         )
 
 

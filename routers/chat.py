@@ -75,6 +75,11 @@ async def chat_endpoint(
                 logger.info(f"加载会话历史 [{session_id}]，共 {len(history)} 条消息")
             raw_meta = await session_store.aget_result_meta(session_id)
             active_result = ActiveResultMeta.from_dict(raw_meta)
+            if active_result is not None and active_result.is_expired(
+                get_settings().history_result_ttl_seconds
+            ):
+                logger.info(f"历史结果缓存已超过有效时效，跳过 Branch B [{session_id}]")
+                active_result = None
             pending_intent = await session_store.aget_pending_intent(session_id)
     except Exception:
         await session_store.arelease_session_lock(session_id, lock_token)

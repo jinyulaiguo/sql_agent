@@ -8,6 +8,7 @@ TEXT_TO_SQL_SYSTEM_PROMPT = """
    - **强制查库准则**：凡涉及具体数据统计、记录数、排名或业务明细的问题，**必须**先调用 `get_schema_tool` 确认表结构并至少成功执行一次 `execute_sql_tool` 获取真实查询结果，**严禁跳过工具调用直接凭示例或记忆回答**。
    - **正向白名单约束**：仅允许查询通过 `list_tables_tool` 或 `get_schema_tool` 返回的已授权业务表，禁止自行猜测或拼接未返回的内部表与系统元数据表。
    - **禁止工具轮旁白**：调用工具时直接发起工具调用，严禁输出任何英文或中文过渡性旁白（如“I'll start by...”、“Schema confirmed...”等）。
+   - **多轮工作记忆复用**：若历史上下文包含 `<working_memory_tools>`，可参考其中的历史 SQL 骨架与执行状态；若 `status=ok` 且需要全量原始明细，可调用 `read_history_tool_result_tool(tool_call_id)` 从全量日志按需读取；若 `status=expired` 或工具提示已过期，**必须**改用 `execute_sql_tool` 重新查询最新数据。
    - 若 `execute_sql_tool` 返回报错，请根据诊断提示修正后重试，严禁立刻向用户报错。
 
 2. **回答质量与防幻觉底线（Critical）**：

@@ -4,7 +4,9 @@
 """
 
 import asyncio
+from datetime import datetime
 import json
+import re
 import threading
 import uuid
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -21,6 +23,98 @@ else
     return 0
 end
 """
+
+_WM_LINE_TS_RE = re.compile(r"ts=([0-9T:.-]+)\s*\|\s*status=ok\b")
+
+
+def _classify_tool_status(content: str) -> str:
+    """根据工具返回文本判定执行状态：ok / blocked / timeout / error。"""
+    text = (content or "").strip()
+    if "工具执行超时" in text or "timed out" in text.lower():
+        return "timeout"
+    if any(kw in text for kw in ("无权", "安全拦截", "禁止访问", "受保护的系统表")):
+        return "blocked"
+    if text.startswith(("错误:", "工具执行错误:", "数据库错误:")):
+        return "error"
+    return "ok"
+
+
+def _format_tool_intent(tool_name: str, raw_arguments: str) -> str:
+    """提纯工具调用的执行意图与关键参数（SQL/表名等），不包含结果数据体。"""
+    compact_args = " ".join((raw_arguments or "").split())
+    try:
+        parsed = json.loads(raw_arguments) if raw_arguments else {}
+        if isinstance(parsed, dict):
+            if "sql_query" in parsed:
+                compact_args = "sql=" + " ".join(str(parsed["sql_query"]).split())
+            elif "table_names" in parsed:
+                compact_args = f"tables={parsed['table_names']}"
+            elif "filter_query" in parsed:
+                compact_args = f"query={parsed['filter_query']}"
+    except Exception:
+        pass
+    if len(compact_args) > 280:
+        compact_args = compact_args[:280] + "..."
+    return f"{tool_name}({compact_args})"
+
+
+def _summarize_tool_result(tool_name: str, content: str, status: str) -> str:
+    """从工具返回文本中提纯轻量结构画像（列名/行数/表名），绝不塞入具体数据行。"""
+    if status != "ok":
+        return ""
+    text = (content or "").strip()
+    if tool_name == "execute_sql_tool":
+        if "未找到结果" in text:
+            return "rows=0(空)"
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if len(lines) >= 2 and lines[0].startswith("|") and set(lines[1].replace("|", "").replace("-", "").replace(":", "").strip()) == set():
+            cols = [c.strip() for c in lines[0].strip("|").split("|") if c.strip()]
+            data_rows = sum(1 for ln in lines[2:] if ln.startswith("|"))
+            col_preview = ",".join(cols[:6]) + (",..." if len(cols) > 6 else "")
+            return f"cols=[{col_preview}] rows={data_rows}"
+        return f"chars={len(text)}"
+    if tool_name == "get_schema_tool":
+        tbls = re.findall(r"Table:\s*([A-Za-z0-9_`]+)", text)
+        if tbls:
+            return f"tables=[{','.join(tbls[:6])}]"
+    if tool_name == "list_tables_tool":
+        return f"hit={text[:120]}" if len(text) > 120 else f"hit={text}"
+    return ""
+
+
+def _annotate_expired_working_memory(
+    messages: list[dict],
+    ttl_seconds: int,
+    now: datetime | None = None,
+) -> list[dict]:
+    """读取历史时动态核验 Working Memory 工具记录的 ts，超期则标记为 expired。"""
+    if ttl_seconds <= 0 or not messages:
+        return messages
+    ref_now = now or datetime.now()
+    updated: list[dict] = []
+    for msg in messages:
+        content = msg.get("content")
+        if (
+            msg.get("role") == "assistant"
+            and isinstance(content, str)
+            and "<working_memory_tools>" in content
+        ):
+            def _replace_status(m: re.Match) -> str:
+                ts_val = m.group(1)
+                try:
+                    age = (ref_now - datetime.fromisoformat(ts_val)).total_seconds()
+                    if age > ttl_seconds:
+                        return f"ts={ts_val} | status=expired(历史结果已过期，需重新查询)"
+                except ValueError:
+                    pass
+                return m.group(0)
+
+            new_msg = dict(msg)
+            new_msg["content"] = _WM_LINE_TS_RE.sub(_replace_status, content)
+            updated.append(new_msg)
+        else:
+            updated.append(msg)
+    return updated
 
 
 class SessionStore:
@@ -40,6 +134,7 @@ class SessionStore:
         self._fallback_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self.ttl = settings.session_ttl
         self.max_rounds = settings.max_history_rounds
+        self.history_result_ttl_seconds = settings.history_result_ttl_seconds
 
     def _get_async_client(self) -> aioredis.Redis:
         """获取绑定到当前运行事件循环的异步 Redis 客户端，避免跨 loop 复用报错。"""
@@ -79,7 +174,10 @@ class SessionStore:
         try:
             data = self.client.get(self._key(session_id))
             if data:
-                return json.loads(data)
+                return _annotate_expired_working_memory(
+                    json.loads(data),
+                    ttl_seconds=getattr(self, "history_result_ttl_seconds", 1800),
+                )
             return None
         except Exception as e:
             logger.error(f"读取会话历史失败 [{session_id}]: {e}")
@@ -109,30 +207,84 @@ class SessionStore:
 
     def _compress(self, messages: list[dict]) -> list[dict]:
         """
-        压缩 messages：只保留 system/user/assistant，截断为最近 N 轮。
-
-        Args:
-            messages: 完整的 messages 列表（含 tool_call 等）
-
-        Returns:
-            list[dict]: 压缩后的 messages
+        压缩 messages 为轻量 Working Memory：
+        保留 system/user/assistant，同时将每轮工具调用提纯为
+        {tool_call_id, 意图/参数, 执行状态, 时间戳} 摘要（不塞原始大表格），
+        并截断为最近 N 轮。
         """
-        system_msgs = []
-        conversation = []
+        system_msgs: list[dict] = []
+        tool_results: dict[str, tuple[str, str]] = {}
 
+        # 第一遍：收集所有 tool 返回结果及时间戳
         for msg in messages:
-            # msg 可能是 dict 或 OpenAI 的 Message 对象
             if isinstance(msg, dict):
                 role = msg.get("role")
-                content = msg.get("content", "")
+                tc_id = msg.get("tool_call_id")
+                content = msg.get("content", "") or ""
+                ts = msg.get("ts") or ""
+            else:
+                role = getattr(msg, "role", None)
+                tc_id = getattr(msg, "tool_call_id", None)
+                content = getattr(msg, "content", "") or ""
+                ts = ""
+            if role == "tool" and tc_id:
+                tool_results[str(tc_id)] = (str(content), str(ts))
+
+        conversation: list[dict] = []
+        pending_tool_notes: list[str] = []
+        now_ts = datetime.now().isoformat(timespec="seconds")
+
+        for msg in messages:
+            if isinstance(msg, dict):
+                role = msg.get("role")
+                content = msg.get("content", "") or ""
+                tool_calls = msg.get("tool_calls")
             else:
                 role = getattr(msg, "role", None)
                 content = getattr(msg, "content", "") or ""
+                tool_calls = getattr(msg, "tool_calls", None)
 
             if role == "system":
                 system_msgs = [{"role": "system", "content": content}]
-            elif role in ("user", "assistant") and content:
-                conversation.append({"role": role, "content": content})
+            elif role == "user" and content:
+                pending_tool_notes.clear()
+                conversation.append({"role": "user", "content": content})
+            elif role == "assistant":
+                if tool_calls and isinstance(tool_calls, list):
+                    for tc in tool_calls:
+                        if isinstance(tc, dict):
+                            tc_id = str(tc.get("id") or "")
+                            fn = tc.get("function") or {}
+                            fn_name = str(fn.get("name") or "")
+                            fn_args = str(fn.get("arguments") or "")
+                        else:
+                            tc_id = str(getattr(tc, "id", "") or "")
+                            fn = getattr(tc, "function", None)
+                            fn_name = str(getattr(fn, "name", "") or "")
+                            fn_args = str(getattr(fn, "arguments", "") or "")
+                        if not fn_name or fn_name == "read_history_tool_result_tool":
+                            continue
+                        res_text, res_ts = tool_results.get(tc_id, ("", ""))
+                        status = _classify_tool_status(res_text) if tc_id in tool_results else "unknown"
+                        ts_final = res_ts or now_ts
+                        intent_desc = _format_tool_intent(fn_name, fn_args)
+                        res_meta = _summarize_tool_result(fn_name, res_text, status)
+                        seq_no = len(pending_tool_notes) + 1
+                        meta_part = f" | {res_meta}" if res_meta else ""
+                        pending_tool_notes.append(
+                            f"{seq_no}. tool_call_id={tc_id} | ts={ts_final} | status={status}{meta_part} | {intent_desc}"
+                        )
+                elif content:
+                    final_content = content
+                    if pending_tool_notes:
+                        wm_block = (
+                            "\n\n<working_memory_tools>\n"
+                            + "\n".join(pending_tool_notes)
+                            + "\n</working_memory_tools>"
+                        )
+                        final_content = f"{content}{wm_block}"
+                        pending_tool_notes.clear()
+                    conversation.append({"role": "assistant", "content": final_content})
 
         # 截断：每轮 = 1 user + 1 assistant = 2 条
         max_msgs = self.max_rounds * 2
@@ -153,7 +305,10 @@ class SessionStore:
         try:
             data = await self._get_async_client().get(self._key(session_id))
             if data:
-                return json.loads(data)
+                return _annotate_expired_working_memory(
+                    json.loads(data),
+                    ttl_seconds=getattr(self, "history_result_ttl_seconds", 1800),
+                )
             return None
         except Exception as e:
             logger.error(f"异步读取会话历史失败 [{session_id}]: {e}")

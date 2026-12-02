@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     # Redis Configuration
     redis_url: str = "redis://localhost:6379/0"
     session_ttl: int = 1800  # 会话过期时间（秒），默认 30 分钟
+    history_result_ttl_seconds: int = 1800  # 历史查询结果有效时效（秒），超时需重查（<=0 不限制）
     max_history_rounds: int = 5  # 最大保留对话轮数
     
     # Auth & JWT Configuration
