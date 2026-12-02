@@ -24,3 +24,12 @@ class DatabaseExecutionError(TextToSQLError):
 class RAGRetrievalError(TextToSQLError):
     """RAG 检索失败时抛出"""
     pass
+
+
+class BudgetExceededError(TextToSQLError):
+    """请求级 6 维预算（Token/Tool/Time/Cost/Iteration/Concurrency）超限时抛出"""
+
+    def __init__(self, dimension: str, message: str, trace_id: str = "") -> None:
+        self.dimension = dimension
+        self.trace_id = trace_id
+        super().__init__(message)

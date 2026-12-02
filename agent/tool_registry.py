@@ -14,6 +14,8 @@ import anyio
 from loguru import logger
 from pydantic import BaseModel, ValidationError
 
+from agent.tracing import SpanType, start_span
+
 
 @dataclass
 class RegisteredTool:
@@ -79,46 +81,62 @@ class ToolRegistry:
         Returns:
             tuple[str, dict, bool]: (执行结果字符串, 解析后的参数字典, 是否发生错误)
         """
-        tool = self._tools.get(name)
-        if not tool:
-            logger.error(f"❌ 未知工具: {name}")
-            return f"错误: 未知工具 '{name}'。", {}, True
+        with start_span(
+            SpanType.TOOL,
+            f"tool:{name}",
+            attributes={
+                "gen_ai.tool.name": name,
+                "tool.arguments": raw_arguments,
+            },
+        ) as tool_span:
+            tool = self._tools.get(name)
+            if not tool:
+                err_msg = f"错误: 未知工具 '{name}'。"
+                logger.error(f"❌ 未知工具: {name}")
+                tool_span.mark_error(err_msg)
+                return err_msg, {}, True
 
-        try:
-            parsed_args = json.loads(raw_arguments) if raw_arguments else {}
-            if not isinstance(parsed_args, dict):
-                raise ValueError("工具参数必须是 JSON 对象")
-        except (json.JSONDecodeError, ValueError) as e:
-            err_msg = f"错误: 工具 {name} 的参数 JSON 解析失败 ({e})，请输出合法的 JSON 对象后重试。"
-            logger.warning(err_msg)
-            return err_msg, {}, True
+            try:
+                parsed_args = json.loads(raw_arguments) if raw_arguments else {}
+                if not isinstance(parsed_args, dict):
+                    raise ValueError("工具参数必须是 JSON 对象")
+            except (json.JSONDecodeError, ValueError) as e:
+                err_msg = f"错误: 工具 {name} 的参数 JSON 解析失败 ({e})，请输出合法的 JSON 对象后重试。"
+                logger.warning(err_msg)
+                tool_span.mark_error(err_msg)
+                return err_msg, {}, True
 
-        try:
-            validated = tool.args_schema.model_validate(parsed_args)
-        except ValidationError as e:
-            err_msg = f"错误: 工具 {name} 参数校验失败: {e}。请检查参数名称和类型后重试。"
-            logger.warning(err_msg)
-            return err_msg, parsed_args, True
+            try:
+                validated = tool.args_schema.model_validate(parsed_args)
+            except ValidationError as e:
+                err_msg = f"错误: 工具 {name} 参数校验失败: {e}。请检查参数名称和类型后重试。"
+                logger.warning(err_msg)
+                tool_span.mark_error(err_msg)
+                return err_msg, parsed_args, True
 
-        kwargs = validated.model_dump()
-        try:
-            if inspect.iscoroutinefunction(tool.func):
-                coro = tool.func(**kwargs)
-            else:
-                coro = anyio.to_thread.run_sync(functools.partial(tool.func, **kwargs))
+            kwargs = validated.model_dump()
+            try:
+                if inspect.iscoroutinefunction(tool.func):
+                    coro = tool.func(**kwargs)
+                else:
+                    coro = anyio.to_thread.run_sync(functools.partial(tool.func, **kwargs))
 
-            if timeout_seconds is not None and timeout_seconds > 0:
-                result = await asyncio.wait_for(coro, timeout=timeout_seconds)
-            else:
-                result = await coro
-            return str(result), kwargs, False
-        except TimeoutError:
-            logger.error(f"⏱️ 工具 {name} 执行超时 (>{timeout_seconds}s)")
-            return (
-                f"工具执行超时（>{timeout_seconds}s），请简化查询或拆分子步骤后重试。",
-                kwargs,
-                True,
-            )
-        except Exception as e:
-            logger.error(f"❌ 工具 {name} 执行失败: {e}")
-            return f"工具执行错误: {e}", kwargs, True
+                if timeout_seconds is not None and timeout_seconds > 0:
+                    result = await asyncio.wait_for(coro, timeout=timeout_seconds)
+                else:
+                    result = await coro
+                result_str = str(result)
+                tool_span.set_attribute("tool.result_preview", result_str)
+                if result_str.startswith("错误:"):
+                    tool_span.mark_error(result_str, status="blocked")
+                return result_str, kwargs, False
+            except TimeoutError:
+                err_msg = f"工具执行超时（>{timeout_seconds}s），请简化查询或拆分子步骤后重试。"
+                logger.error(f"⏱️ 工具 {name} 执行超时 (>{timeout_seconds}s)")
+                tool_span.mark_error(err_msg, status="timeout")
+                return err_msg, kwargs, True
+            except Exception as e:
+                err_msg = f"工具执行错误: {e}"
+                logger.error(f"❌ 工具 {name} 执行失败: {e}")
+                tool_span.mark_error(err_msg)
+                return err_msg, kwargs, True

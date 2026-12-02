@@ -12,7 +12,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from loguru import logger
 
-from config.logging import setup_logging
+from agent.tracing import configure_trace_exporter, shutdown_tracing
+from config.logging import setup_logging, shutdown_logging
 from config.settings import get_settings
 from db.engine import engine
 from db.permission_init import ensure_permission_schema_and_seed
@@ -21,7 +22,21 @@ from routers.auth import router as auth_router
 from routers.chat import router as chat_router
 from routers.sessions import router as sessions_router
 
-setup_logging(level=get_settings().log_level)
+_settings = get_settings()
+setup_logging(
+    level=_settings.log_level,
+    log_to_file=_settings.log_to_file,
+    log_dir=_settings.log_dir,
+    log_rotation=_settings.log_rotation,
+    log_retention=_settings.log_retention,
+    audit_retention=_settings.audit_retention,
+    log_compression=_settings.log_compression,
+    log_json=_settings.log_json,
+)
+configure_trace_exporter(
+    log_dir=_settings.log_dir,
+    enabled=_settings.log_to_file,
+)
 
 
 @asynccontextmanager
@@ -35,6 +50,8 @@ async def lifespan(app: FastAPI):
         await session_store.aclose()
         engine.dispose()
         logger.info("Text-to-SQL Agent API 已关闭，数据库连接池与异步 Redis 客户端已释放")
+        shutdown_tracing()
+        shutdown_logging()
 
 
 app = FastAPI(title="Text-to-SQL Agent API", version="2.0.0", lifespan=lifespan)

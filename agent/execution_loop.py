@@ -15,6 +15,7 @@ from typing import AsyncGenerator, Callable
 from loguru import logger
 from pydantic import BaseModel
 
+from agent.budget import get_current_budget_tracker, get_current_trace_id
 from agent.context_builder import ContextBuilder
 from agent.contracts import (
     ExecutionErrorType,
@@ -26,6 +27,7 @@ from agent.contracts import (
 )
 from agent.runtime import AgentRuntime
 from agent.state import AgentState
+from exceptions import BudgetExceededError
 from security.context import get_recorded_active_result
 
 _ERR_TABLE_NOT_FOUND_RE = re.compile(
@@ -271,10 +273,13 @@ class QueryExecutionLoop:
         for turn in range(state.max_iterations):
             state.iteration = turn + 1
             logger.info(
-                f"LOOP2 | iter={state.iteration}/{state.max_iterations} step={state.current_step.value}"
+                f"LOOP2 | trace_id={get_current_trace_id() or '-'} iter={state.iteration}/{state.max_iterations} step={state.current_step.value}"
             )
 
             try:
+                tracker = get_current_budget_tracker()
+                if tracker is not None:
+                    tracker.record_iteration()
                 response = await self.runtime._create_stream_with_retry(messages, tools_schema)
                 current_content = ""
                 tool_calls_dict: dict[int, dict] = {}
@@ -413,6 +418,22 @@ class QueryExecutionLoop:
             except asyncio.CancelledError:
                 logger.warning("Loop 2 流式任务被客户端取消。")
                 raise
+            except BudgetExceededError as e:
+                logger.warning(
+                    f"Loop 2 触及预算上限 [trace_id={e.trace_id or get_current_trace_id()} dimension={e.dimension}]: {e}"
+                )
+                err_msg = f"本次查询已达到单次预算上限（{e}），请缩小问题范围后重试。"
+                _emit_outcome(
+                    ExecutionOutcome(
+                        status=ExecutionStatus.EXECUTION_FAILED,
+                        final_sql=state.generated_sql,
+                        error_detail=str(e),
+                        trace_summary=state.retry_history,
+                        messages=messages,
+                    )
+                )
+                yield json.dumps({"event": "error", "data": err_msg}, ensure_ascii=False)
+                return
             except Exception as e:
                 logger.error(f"Loop 2 执行异常: {e}")
                 err_msg = "抱歉，处理您的问题时发生了内部错误，请稍后重试。"

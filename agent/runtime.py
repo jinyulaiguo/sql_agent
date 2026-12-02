@@ -9,8 +9,10 @@ import json
 from typing import AsyncGenerator
 
 from loguru import logger
-from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
+from openai import AsyncOpenAI
 
+from agent.budget import get_current_budget_tracker
+from agent.llm_adapter import LLMAdapter
 from agent.state import AgentState
 from agent.tool_registry import ToolRegistry
 
@@ -30,6 +32,7 @@ class AgentRuntime:
         tool_concurrency_limit: int = 5,
         tool_timeout_seconds: float = 15.0,
         max_tool_output_chars: int = 8000,
+        llm_adapter: LLMAdapter | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -41,6 +44,12 @@ class AgentRuntime:
         self.tool_concurrency_limit = max(1, tool_concurrency_limit)
         self.tool_timeout_seconds = tool_timeout_seconds
         self.max_tool_output_chars = max(200, max_tool_output_chars)
+        self.llm_adapter = llm_adapter
+
+    def _get_adapter(self) -> LLMAdapter:
+        if self.llm_adapter is not None:
+            return self.llm_adapter
+        return LLMAdapter(self.client)
 
     def _prepare_llm_messages(self, messages: list[dict]) -> list[dict]:
         """组装发往 LLM 的消息副本：仅在请求模型时截断超长 tool 输出，保留原状态与磁盘完整记录。"""
@@ -66,6 +75,10 @@ class AgentRuntime:
         tool_calls: list[dict],
     ) -> list[tuple[dict, str, dict, bool]]:
         """使用 Semaphore 限流并发执行单轮多个 tool_calls，并保持原始返回顺序。"""
+        tracker = get_current_budget_tracker()
+        if tracker is not None:
+            tracker.check_before_tool(len(tool_calls))
+
         semaphore = asyncio.Semaphore(self.tool_concurrency_limit)
 
         async def _run_one(tool_call: dict) -> tuple[dict, str, dict, bool]:
@@ -79,29 +92,22 @@ class AgentRuntime:
                 )
             return tool_call, result, parsed_args, is_error
 
-        return list(await asyncio.gather(*(_run_one(tc) for tc in tool_calls)))
+        results = list(await asyncio.gather(*(_run_one(tc) for tc in tool_calls)))
+        if tracker is not None:
+            tracker.record_tool_call(len(tool_calls))
+        return results
 
     async def _create_stream_with_retry(self, messages: list[dict], tools_schema: list[dict]):
-        """发起带超时、确定性参数及瞬时错误指数退避重试的流式请求。"""
-        max_retries = 2
-        for attempt in range(max_retries + 1):
-            try:
-                return await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=self._prepare_llm_messages(messages),
-                    tools=tools_schema,
-                    tool_choice="auto",
-                    temperature=self.temperature,
-                    max_tokens=self.max_tokens,
-                    timeout=self.timeout,
-                    stream=True,
-                )
-            except (APITimeoutError, APIConnectionError, RateLimitError) as e:
-                if attempt >= max_retries:
-                    raise
-                delay = 0.5 * (2 ** attempt)
-                logger.warning(f"LLM 请求瞬时异常 ({type(e).__name__})，{delay}s 后第 {attempt + 1} 次重试...")
-                await asyncio.sleep(delay)
+        """通过统一 LLMAdapter 发起带超时、预算控制及兼容降级的流式请求。"""
+        return await self._get_adapter().create_stream(
+            model=self.model,
+            messages=self._prepare_llm_messages(messages),
+            tools=tools_schema,
+            tool_choice="auto",
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
+            timeout=self.timeout,
+        )
 
     async def stream_run(
         self,

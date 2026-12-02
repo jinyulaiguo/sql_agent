@@ -6,6 +6,7 @@
 from functools import lru_cache
 import chromadb
 from chromadb.utils import embedding_functions
+from agent.tracing import SpanType, start_span
 from config.settings import get_settings
 from loguru import logger
 from rank_bm25 import BM25Okapi
@@ -84,80 +85,101 @@ class SchemaRetriever:
         if allowed_tables is not None and len(allowed_tables) == 0:
             return []
 
-        allowed_lower = (
-            {t.strip("`").lower() for t in allowed_tables}
-            if allowed_tables is not None
-            else None
-        )
+        with start_span(
+            SpanType.RAG,
+            "schema_retrieve",
+            attributes={
+                "rag.query": query,
+                "rag.top_k": n_results,
+                "rag.has_allowed_filter": allowed_tables is not None,
+            },
+        ) as rag_span:
+            allowed_lower = (
+                {t.strip("`").lower() for t in allowed_tables}
+                if allowed_tables is not None
+                else None
+            )
 
-        def _is_permitted(table_id: str) -> bool:
-            t_low = (table_id or "").strip("`").lower()
-            if not t_low or t_low in SYSTEM_PROTECTED_TABLES:
-                return False
-            if allowed_lower is not None:
-                return t_low in allowed_lower
-            return True
+            def _is_permitted(table_id: str) -> bool:
+                t_low = (table_id or "").strip("`").lower()
+                if not t_low or t_low in SYSTEM_PROTECTED_TABLES:
+                    return False
+                if allowed_lower is not None:
+                    return t_low in allowed_lower
+                return True
 
-        vector_ids: list[str] = []
-        try:
-            # 1. 向量检索 (Vector Search, 前置 metadata 过滤)
-            if allowed_tables is not None:
-                permitted_list = sorted(
-                    t for t in allowed_tables if t.strip("`").lower() not in SYSTEM_PROTECTED_TABLES
+            vector_ids: list[str] = []
+            try:
+                # 1. 向量检索 (Vector Search, 前置 metadata 过滤)
+                if allowed_tables is not None:
+                    permitted_list = sorted(
+                        t for t in allowed_tables if t.strip("`").lower() not in SYSTEM_PROTECTED_TABLES
+                    )
+                    if not permitted_list:
+                        rag_span.set_attribute("rag.hit_tables", [])
+                        return []
+                    where_filter = {"table_name": {"$in": permitted_list}}
+                    vector_n = min(n_results * 2, len(permitted_list), 20)
+                else:
+                    where_filter = {"table_name": {"$nin": sorted(SYSTEM_PROTECTED_TABLES)}}
+                    vector_n = min(n_results * 2, 20)
+
+                vector_res = self.collection.query(
+                    query_texts=[query],
+                    n_results=max(1, vector_n),
+                    where=where_filter,
                 )
-                if not permitted_list:
+                raw_vector_ids = vector_res["ids"][0] if vector_res and vector_res["ids"] else []
+                vector_ids = [tid for tid in raw_vector_ids if _is_permitted(tid)]
+
+                # 2. 关键词检索 (BM25, 融合前前置过滤)
+                bm25_ids = []
+                if self.bm25:
+                    tokenized_query = self._tokenize(query)
+                    scores = self.bm25.get_scores(tokenized_query)
+                    candidate_indices = [
+                        i for i, tid in enumerate(self.all_ids) if _is_permitted(tid)
+                    ]
+                    top_n_indices = sorted(
+                        candidate_indices, key=lambda i: scores[i], reverse=True
+                    )[: min(n_results * 2, 20)]
+                    bm25_ids = [self.all_ids[i] for i in top_n_indices if scores[i] > 0]
+
+                # 3. RRF 融合 (Reciprocal Rank Fusion)
+                rrf_map = {}
+                k = 60
+
+                for rank, table_id in enumerate(vector_ids):
+                    rrf_map[table_id] = rrf_map.get(table_id, 0) + 1.0 / (k + rank + 1)
+
+                for rank, table_id in enumerate(bm25_ids):
+                    rrf_map[table_id] = rrf_map.get(table_id, 0) + 1.0 / (k + rank + 1)
+
+                if not rrf_map:
+                    rag_span.set_attributes(
+                        {"rag.vector_count": len(vector_ids), "rag.bm25_count": len(bm25_ids), "rag.hit_tables": []}
+                    )
                     return []
-                where_filter = {"table_name": {"$in": permitted_list}}
-                vector_n = min(n_results * 2, len(permitted_list), 20)
-            else:
-                where_filter = {"table_name": {"$nin": sorted(SYSTEM_PROTECTED_TABLES)}}
-                vector_n = min(n_results * 2, 20)
 
-            vector_res = self.collection.query(
-                query_texts=[query],
-                n_results=max(1, vector_n),
-                where=where_filter,
-            )
-            raw_vector_ids = vector_res["ids"][0] if vector_res and vector_res["ids"] else []
-            vector_ids = [tid for tid in raw_vector_ids if _is_permitted(tid)]
+                sorted_results = sorted(rrf_map.items(), key=lambda x: x[1], reverse=True)
+                final_ids = [x[0] for x in sorted_results[:n_results]]
 
-            # 2. 关键词检索 (BM25, 融合前前置过滤)
-            bm25_ids = []
-            if self.bm25:
-                tokenized_query = self._tokenize(query)
-                scores = self.bm25.get_scores(tokenized_query)
-                candidate_indices = [
-                    i for i, tid in enumerate(self.all_ids) if _is_permitted(tid)
-                ]
-                top_n_indices = sorted(
-                    candidate_indices, key=lambda i: scores[i], reverse=True
-                )[: min(n_results * 2, 20)]
-                bm25_ids = [self.all_ids[i] for i in top_n_indices if scores[i] > 0]
+                rag_span.set_attributes(
+                    {
+                        "rag.vector_count": len(vector_ids),
+                        "rag.bm25_count": len(bm25_ids),
+                        "rag.hit_tables": final_ids,
+                    }
+                )
+                logger.info(
+                    f"RAG 混合检索命中 (Vector={len(vector_ids)}, BM25={len(bm25_ids)}) -> Final: {final_ids}"
+                )
+                return final_ids
 
-            # 3. RRF 融合 (Reciprocal Rank Fusion)
-            rrf_map = {}
-            k = 60
-
-            for rank, table_id in enumerate(vector_ids):
-                rrf_map[table_id] = rrf_map.get(table_id, 0) + 1.0 / (k + rank + 1)
-
-            for rank, table_id in enumerate(bm25_ids):
-                rrf_map[table_id] = rrf_map.get(table_id, 0) + 1.0 / (k + rank + 1)
-
-            if not rrf_map:
-                return []
-
-            sorted_results = sorted(rrf_map.items(), key=lambda x: x[1], reverse=True)
-            final_ids = [x[0] for x in sorted_results[:n_results]]
-
-            logger.info(
-                f"RAG 混合检索命中 (Vector={len(vector_ids)}, BM25={len(bm25_ids)}) -> Final: {final_ids}"
-            )
-            return final_ids
-
-        except Exception as e:
-            logger.error(f"RAG 混合检索错误: {e}")
-            return [tid for tid in vector_ids if _is_permitted(tid)][:n_results]
+            except Exception as e:
+                rag_span.mark_error(e)
+                logger.error(f"RAG 混合检索错误: {e}")
+                return [tid for tid in vector_ids if _is_permitted(tid)][:n_results]
 
 
 @lru_cache()

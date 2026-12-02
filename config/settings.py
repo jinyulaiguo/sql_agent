@@ -19,6 +19,25 @@ class Settings(BaseSettings):
     intent_timeout_seconds: float = 5.0
     log_level: str = "INFO"
 
+    # Logging & Observability Configuration
+    log_to_file: bool = True
+    log_dir: str = "logs"
+    log_rotation: str = "00:00"
+    log_retention: str = "30 days"
+    audit_retention: str = "90 days"
+    log_compression: str = "zip"
+    log_json: bool = False
+    trace_max_payload_chars: int = 8000
+
+    # 6-Dimension Budget Policy Configuration
+    budget_max_iterations: int = 8
+    budget_tool_concurrency_limit: int = 5
+    budget_max_context_tokens: int = 16000
+    budget_max_total_tokens: int = 32000
+    budget_max_tool_calls: int = 12
+    budget_max_wall_time_seconds: float = 60.0
+    budget_max_cost_usd: float = 0.2
+
     @property
     def effective_intent_model(self) -> str:
         return self.intent_model or self.model_name

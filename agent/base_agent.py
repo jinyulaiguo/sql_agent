@@ -17,9 +17,18 @@ from loguru import logger
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
+from agent.budget import (
+    BudgetPolicy,
+    BudgetTracker,
+    bind_budget_tracker,
+    get_current_budget_tracker,
+)
 from agent.context_builder import ContextBuilder
 from agent.contracts import ExecutionOutcome, IntentSpec, WorkflowNode
 from agent.execution_loop import QueryExecutionLoop
+from agent.llm_adapter import LLMAdapter
+from agent.tracing import SpanType, get_current_span_id, start_span
+from exceptions import BudgetExceededError
 from agent.intent_router import (
     IntentDecision,
     IntentResolutionLoop,
@@ -204,19 +213,20 @@ class TextToSQLAgent:
             f"【用户追问】\n{decision.rewritten_query or raw_user_query}"
         )
         try:
-            resp = await asyncio.wait_for(
-                self.client.chat.completions.create(
-                    model=self.model,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0,
-                    max_tokens=1500,
-                    stream=False,
-                ),
+            adapter = getattr(self, "llm_adapter", None) or LLMAdapter(self.client)
+            resp = await adapter.create_completion(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0,
+                max_tokens=1500,
                 timeout=30.0,
             )
             answer = (resp.choices[0].message.content or "").strip() if resp.choices else ""
             if not answer:
                 answer = "已完成结果分析，暂无更多补充说明。"
+        except BudgetExceededError as e:
+            logger.warning(f"分支 B 再加工触及预算上限 [{e.dimension}]: {e}")
+            answer = f"本次查询已达到单次预算上限（{e}），建议缩小问题范围后重试。"
         except Exception as e:
             logger.error(f"分支 B 再加工失败: {e}")
             answer = "分析上一轮结果时出现异常，请稍后重试或重新发起数据查询。"
@@ -239,7 +249,58 @@ class TextToSQLAgent:
         active_result: Optional[ActiveResultMeta] = None,
     ) -> AsyncGenerator[str, None]:
         """Outer Workflow 状态机流式主入口：控制 Loop 1、挂起确认与 Loop 2 调度。"""
-        logger.info(f"用户查询 (Stream): {user_query}")
+        if get_current_budget_tracker() is None:
+            fallback_tracker = BudgetTracker(policy=BudgetPolicy.from_settings(get_settings()))
+            with bind_budget_tracker(fallback_tracker):
+                async for ev in self._run_workflow_stream(
+                    user_query=user_query,
+                    history=history,
+                    active_result=active_result,
+                ):
+                    yield ev
+            return
+
+        async for ev in self._run_workflow_stream(
+            user_query=user_query,
+            history=history,
+            active_result=active_result,
+        ):
+            yield ev
+
+    async def _run_workflow_stream(
+        self,
+        user_query: str,
+        history: Optional[list[dict]] = None,
+        active_result: Optional[ActiveResultMeta] = None,
+    ) -> AsyncGenerator[str, None]:
+        if get_current_span_id():
+            async for ev in self._run_workflow_stream_inner(
+                user_query=user_query,
+                history=history,
+                active_result=active_result,
+            ):
+                yield ev
+            return
+
+        with start_span(
+            SpanType.WORKFLOW,
+            "agent_stream_run",
+            attributes={"user_query": user_query},
+        ):
+            async for ev in self._run_workflow_stream_inner(
+                user_query=user_query,
+                history=history,
+                active_result=active_result,
+            ):
+                yield ev
+
+    async def _run_workflow_stream_inner(
+        self,
+        user_query: str,
+        history: Optional[list[dict]] = None,
+        active_result: Optional[ActiveResultMeta] = None,
+    ) -> AsyncGenerator[str, None]:
+        """Outer Workflow 内部执行体，统一捕获 BudgetExceededError。"""
         record_active_result(None)
         if active_result is None:
             active_result = get_incoming_active_result()
@@ -301,27 +362,38 @@ class TextToSQLAgent:
             if ctx.node == WorkflowNode.PREWARM_AND_ROUTE:
                 yield json.dumps({"event": "thought", "data": "正在理解问题..."}, ensure_ascii=False)
                 should_prewarm = not ctx.history and ctx.pending_intent is None
-                if should_prewarm:
-                    ctx.resolution, ctx.prewarm_tables = await asyncio.gather(
-                        intent_loop.resolve(
+                try:
+                    if should_prewarm:
+                        ctx.resolution, ctx.prewarm_tables = await asyncio.gather(
+                            intent_loop.resolve(
+                                user_query=ctx.user_query,
+                                history=ctx.history,
+                                domain_summary=ctx.domain_summary,
+                                allowed_tables=ctx.allowed_tables,
+                                active_result=ctx.active_result,
+                                pending_intent=ctx.pending_intent,
+                            ),
+                            self._retrieve_schemas_safe(ctx.user_query, ctx.allowed_tables),
+                        )
+                    else:
+                        ctx.resolution = await intent_loop.resolve(
                             user_query=ctx.user_query,
                             history=ctx.history,
                             domain_summary=ctx.domain_summary,
                             allowed_tables=ctx.allowed_tables,
                             active_result=ctx.active_result,
                             pending_intent=ctx.pending_intent,
-                        ),
-                        self._retrieve_schemas_safe(ctx.user_query, ctx.allowed_tables),
+                        )
+                except BudgetExceededError as e:
+                    logger.warning(f"Loop 1 意图路由触及预算上限 [{e.dimension}]: {e}")
+                    yield json.dumps(
+                        {
+                            "event": "error",
+                            "data": f"本次查询已达到单次预算上限（{e}），请缩小问题范围后重试。",
+                        },
+                        ensure_ascii=False,
                     )
-                else:
-                    ctx.resolution = await intent_loop.resolve(
-                        user_query=ctx.user_query,
-                        history=ctx.history,
-                        domain_summary=ctx.domain_summary,
-                        allowed_tables=ctx.allowed_tables,
-                        active_result=ctx.active_result,
-                        pending_intent=ctx.pending_intent,
-                    )
+                    return
                 ctx.node = WorkflowNode.INTENT_LOOP
                 continue
 

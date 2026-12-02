@@ -21,7 +21,10 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from agent.contracts import IntentSpec
+from agent.llm_adapter import LLMAdapter
+from agent.tracing import SpanType, start_span
 from config.settings import get_settings
+from exceptions import BudgetExceededError
 from security.context import ActiveResultMeta
 
 
@@ -246,72 +249,111 @@ class IntentRouter:
         active_result: ActiveResultMeta | None = None,
     ) -> tuple[IntentDecision, bool]:
         """执行 L1 + L2 路由判定，返回 (IntentDecision, used_fallback)。"""
-        started = time.perf_counter()
-        l1 = self.classify_l1(user_query)
-        if l1 is not None:
-            latency_ms = round((time.perf_counter() - started) * 1000, 1)
-            logger.info(
-                f"INTENT_ROUTE | stage=L1 route={l1.route.value} latency_ms={latency_ms} "
-                f"fallback=False reason={l1.reason_code}"
+        with start_span(
+            SpanType.AGENT_PLAN,
+            "intent_route",
+            attributes={"user_query": user_query},
+        ) as plan_span:
+            started = time.perf_counter()
+            l1 = self.classify_l1(user_query)
+            if l1 is not None:
+                latency_ms = round((time.perf_counter() - started) * 1000, 1)
+                plan_span.set_attributes(
+                    {
+                        "stage": "L1",
+                        "route": l1.route.value,
+                        "fallback": False,
+                        "reason_code": l1.reason_code,
+                    }
+                )
+                logger.info(
+                    f"INTENT_ROUTE | stage=L1 route={l1.route.value} latency_ms={latency_ms} "
+                    f"fallback=False reason={l1.reason_code}"
+                )
+                return l1, False
+
+            if self.client is None:
+                fallback = IntentDecision(
+                    route=IntentRoute.QUERY_C1_CLEAR,
+                    rewritten_query=user_query,
+                    rag_query=user_query,
+                    reason_code="no_llm_client_fail_open",
+                )
+                plan_span.set_attributes(
+                    {
+                        "stage": "L2",
+                        "route": fallback.route.value,
+                        "fallback": True,
+                        "reason_code": fallback.reason_code,
+                    }
+                )
+                return fallback, True
+
+            messages = self._build_l2_messages(
+                user_query=user_query,
+                history=history,
+                domain_summary=domain_summary or {},
+                active_result=active_result,
             )
-            return l1, False
 
-        if self.client is None:
-            fallback = IntentDecision(
-                route=IntentRoute.QUERY_C1_CLEAR,
-                rewritten_query=user_query,
-                rag_query=user_query,
-                reason_code="no_llm_client_fail_open",
-            )
-            return fallback, True
-
-        messages = self._build_l2_messages(
-            user_query=user_query,
-            history=history,
-            domain_summary=domain_summary or {},
-            active_result=active_result,
-        )
-
-        try:
-            resp = await asyncio.wait_for(
-                self.client.chat.completions.create(
+            try:
+                adapter = getattr(self, "llm_adapter", None) or LLMAdapter(self.client)
+                resp = await adapter.create_completion(
                     model=self.model,
                     messages=messages,
                     temperature=0,
                     max_tokens=350,
-                    stream=False,
-                ),
-                timeout=self.timeout_seconds,
-            )
-            raw_content = resp.choices[0].message.content if resp.choices else ""
-            parsed = json.loads(_strip_json_fences(raw_content))
-            decision = IntentDecision.model_validate(parsed)
-            if not decision.rewritten_query.strip():
-                decision.rewritten_query = user_query
-            if not decision.rag_query.strip():
-                decision.rag_query = decision.rewritten_query
-            latency_ms = round((time.perf_counter() - started) * 1000, 1)
-            logger.info(
-                f"INTENT_ROUTE | stage=L2 route={decision.route.value} latency_ms={latency_ms} "
-                f"fallback=False rewritten={decision.rewritten_query[:80]!r} "
-                f"rag_query={decision.rag_query[:80]!r}"
-            )
-            return decision, False
-        except Exception as e:
-            latency_ms = round((time.perf_counter() - started) * 1000, 1)
-            logger.warning(
-                f"INTENT_ROUTE | stage=L2 route=QUERY_C1_CLEAR latency_ms={latency_ms} "
-                f"fallback=True error={e!r}"
-            )
-            return (
-                IntentDecision(
-                    route=IntentRoute.QUERY_C1_CLEAR,
-                    rewritten_query=user_query,
-                    rag_query=user_query,
-                    reason_code="l2_fail_open",
-                ),
-                True,
-            )
+                    timeout=self.timeout_seconds,
+                )
+                raw_content = resp.choices[0].message.content if resp.choices else ""
+                parsed = json.loads(_strip_json_fences(raw_content))
+                decision = IntentDecision.model_validate(parsed)
+                if not decision.rewritten_query.strip():
+                    decision.rewritten_query = user_query
+                if not decision.rag_query.strip():
+                    decision.rag_query = decision.rewritten_query
+                latency_ms = round((time.perf_counter() - started) * 1000, 1)
+                plan_span.set_attributes(
+                    {
+                        "stage": "L2",
+                        "route": decision.route.value,
+                        "fallback": False,
+                        "rewritten_query": decision.rewritten_query,
+                        "rag_query": decision.rag_query,
+                        "reason_code": decision.reason_code,
+                    }
+                )
+                logger.info(
+                    f"INTENT_ROUTE | stage=L2 route={decision.route.value} latency_ms={latency_ms} "
+                    f"fallback=False rewritten={decision.rewritten_query[:80]!r} "
+                    f"rag_query={decision.rag_query[:80]!r}"
+                )
+                return decision, False
+            except BudgetExceededError:
+                raise
+            except Exception as e:
+                latency_ms = round((time.perf_counter() - started) * 1000, 1)
+                plan_span.set_attributes(
+                    {
+                        "stage": "L2",
+                        "route": IntentRoute.QUERY_C1_CLEAR.value,
+                        "fallback": True,
+                        "reason_code": "l2_fail_open",
+                    }
+                )
+                logger.warning(
+                    f"INTENT_ROUTE | stage=L2 route=QUERY_C1_CLEAR latency_ms={latency_ms} "
+                    f"fallback=True error={e!r}"
+                )
+                return (
+                    IntentDecision(
+                        route=IntentRoute.QUERY_C1_CLEAR,
+                        rewritten_query=user_query,
+                        rag_query=user_query,
+                        reason_code="l2_fail_open",
+                    ),
+                    True,
+                )
 
     @staticmethod
     def check_branch_b_admission(

@@ -9,6 +9,9 @@ from fastapi.responses import StreamingResponse
 from loguru import logger
 
 from agent.base_agent import get_agent
+from agent.budget import BudgetPolicy, BudgetTracker, bind_budget_tracker
+from agent.tracing import SpanType, bind_trace_session_id, start_span
+from config.settings import get_settings
 from db.message_log_store import message_log_store
 from db.models import User
 from db.session_store import session_store
@@ -78,12 +81,24 @@ async def chat_endpoint(
         raise
 
     user_ctx = build_user_context_from_user(current_user)
+    tracker = BudgetTracker(policy=BudgetPolicy.from_settings(get_settings()))
 
     async def stream_generator():
         with (
             bind_user_context(user_ctx),
             bind_incoming_active_result(active_result),
             bind_incoming_pending_intent(pending_intent),
+            bind_budget_tracker(tracker),
+            bind_trace_session_id(session_id),
+            start_span(
+                SpanType.WORKFLOW,
+                "chat_request",
+                attributes={
+                    "user_id": current_user.id,
+                    "role": user_ctx.role,
+                    "user_query": request.message,
+                },
+            ) as root_span,
         ):
             try:
                 yield f'data: {{"event": "session", "data": "{session_id}"}}\n\n'
@@ -140,9 +155,27 @@ async def chat_endpoint(
                     elif act == "clear":
                         await session_store.aclear_pending_intent(session_id)
 
+                summary = tracker.to_summary_dict()
+                root_span.set_attributes(
+                    {
+                        "total_tokens": summary["total_tokens"],
+                        "llm_calls": summary["llm_calls"],
+                        "tool_calls": summary["tool_calls"],
+                        "exceeded_dimension": summary["exceeded_dimension"],
+                    }
+                )
+                logger.info(
+                    f"TRACE_SUMMARY | trace_id={summary['trace_id']} session_id={session_id} "
+                    f"elapsed_ms={summary['elapsed_ms']} iterations={summary['iterations']} "
+                    f"llm_calls={summary['llm_calls']} tool_calls={summary['tool_calls']} "
+                    f"total_tokens={summary['total_tokens']} cost_usd={summary['estimated_cost_usd']} "
+                    f"exceeded={summary['exceeded_dimension']}"
+                )
                 done_payload = {
                     "event": "done",
                     "ts": datetime.now().isoformat(timespec="seconds"),
+                    "trace_id": summary["trace_id"],
+                    "usage": summary,
                 }
                 yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
             finally:

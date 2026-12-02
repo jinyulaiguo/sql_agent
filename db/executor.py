@@ -4,6 +4,7 @@
 """
 
 from sqlalchemy import text
+from agent.budget import get_current_trace_id
 from db.engine import engine
 from security.context import ActiveResultMeta, get_current_user_context, record_active_result
 from security.data_masking import get_data_masker
@@ -25,9 +26,10 @@ def _log_sql_audit(
     user_ctx = get_current_user_context()
     user_id = user_ctx.user_id if user_ctx else "anonymous"
     role = user_ctx.role if user_ctx else "none"
+    trace_id = get_current_trace_id() or "-"
     compact_sql = " ".join((sql_query or "").split())[:300]
     logger.info(
-        f"SQL_AUDIT | user_id={user_id} role={role} status={status} "
+        f"SQL_AUDIT | trace_id={trace_id} user_id={user_id} role={role} status={status} "
         f"rows={row_count} masked_cols={masked_cols or []} sql={compact_sql!r}"
         + (f" error={error!r}" if error else "")
     )
