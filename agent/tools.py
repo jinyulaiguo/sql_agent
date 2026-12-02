@@ -96,11 +96,6 @@ def get_schema_tool(table_names: List[str]) -> str:
                     columns=[
                         col for col in schema.columns if col.name.lower() not in hidden_cols
                     ],
-                    foreign_keys=[
-                        fk
-                        for fk in schema.foreign_keys
-                        if fk.column.lower() not in hidden_cols
-                    ],
                 )
             schemas_text.append(schema.to_text_representation())
         return "\n\n".join(schemas_text)

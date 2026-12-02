@@ -12,10 +12,11 @@ from sqlalchemy import or_
 
 from db.engine import SessionLocal
 from db.message_log_store import message_log_store
-from db.models import ChatMessage, ChatSession, User
+from db.models import ChatMessage, ChatSession, RolePermission, User
 from db.session_store import session_store
 
 TEST_USER_PREFIX = "__autotest__"
+TEST_ROLE_PREFIX = "__autotest_role_"
 TEST_SESSION_PREFIX = "at-"
 TEST_TITLE_PREFIX = "[AUTOTEST]"
 
@@ -28,6 +29,14 @@ def new_run_id() -> str:
 def make_test_username(run_id: str, suffix: str = "") -> str:
     """构造测试用户名（长度 <= 50）。"""
     raw = f"{TEST_USER_PREFIX}{run_id}"
+    if suffix:
+        raw = f"{raw}_{suffix}"
+    return raw[:50]
+
+
+def make_test_role_name(run_id: str, suffix: str = "") -> str:
+    """构造测试角色名（长度 <= 50，适配 RolePermission.role / User.role）。"""
+    raw = f"{TEST_ROLE_PREFIX}{run_id}"
     if suffix:
         raw = f"{raw}_{suffix}"
     return raw[:50]
@@ -64,14 +73,19 @@ def cleanup_redis_keys(patterns: list[str] | None = None) -> int:
 def cleanup_specific_entities(
     session_ids: list[str] | None = None,
     usernames: list[str] | None = None,
+    role_names: list[str] | None = None,
+    role_permission_ids: list[int] | None = None,
 ) -> dict[str, int]:
-    """精准清理单次测试记录的会话与测试用户（按外键顺序删除）。"""
+    """精准清理单次测试记录的会话、测试用户与临时角色权限（按外键顺序删除）。"""
     sids = [s for s in (session_ids or []) if s]
     unames = [u for u in (usernames or []) if u]
+    rnames = [r for r in (role_names or []) if r]
+    rids = [rid for rid in (role_permission_ids or []) if rid is not None]
     stats = {
         "mysql_messages": 0,
         "mysql_sessions": 0,
         "mysql_users": 0,
+        "mysql_role_permissions": 0,
         "redis_keys": 0,
         "jsonl_files": 0,
     }
@@ -122,6 +136,18 @@ def cleanup_specific_entities(
                 .delete(synchronize_session=False)
             )
 
+        if rids or rnames:
+            perm_filters = []
+            if rids:
+                perm_filters.append(RolePermission.id.in_(rids))
+            if rnames:
+                perm_filters.append(RolePermission.role.in_(rnames))
+            stats["mysql_role_permissions"] = (
+                db.query(RolePermission)
+                .filter(or_(*perm_filters))
+                .delete(synchronize_session=False)
+            )
+
         db.commit()
     except Exception as e:
         db.rollback()
@@ -150,6 +176,7 @@ def cleanup_autotest_data() -> dict[str, int]:
         "mysql_messages": 0,
         "mysql_sessions": 0,
         "mysql_users": 0,
+        "mysql_role_permissions": 0,
         "redis_keys": 0,
         "jsonl_files": 0,
     }
@@ -196,6 +223,12 @@ def cleanup_autotest_data() -> dict[str, int]:
                 .filter(User.id.in_(test_user_ids))
                 .delete(synchronize_session=False)
             )
+
+        stats["mysql_role_permissions"] = (
+            db.query(RolePermission)
+            .filter(RolePermission.role.like(f"{TEST_ROLE_PREFIX}%"))
+            .delete(synchronize_session=False)
+        )
 
         db.commit()
     except Exception as e:
