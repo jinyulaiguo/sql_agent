@@ -12,6 +12,7 @@ from loguru import logger
 from openai import AsyncOpenAI
 
 from agent.budget import get_current_budget_tracker
+from agent.cancellation import get_current_cancellation_handle
 from agent.llm_adapter import LLMAdapter
 from agent.state import AgentState
 from agent.tool_registry import ToolRegistry
@@ -127,6 +128,10 @@ class AgentRuntime:
         tools_schema = self.tool_registry.to_openai_tools()
 
         for turn in range(self.max_turns):
+            cancel_handle = get_current_cancellation_handle()
+            if cancel_handle is not None:
+                cancel_handle.raise_if_cancelled()
+
             run_state.step_count = turn + 1
             logger.info(f"--- [Turn {run_state.step_count}] ---")
             logger.debug(
@@ -141,6 +146,8 @@ class AgentRuntime:
                 has_started_generating = False
 
                 async for chunk in response:
+                    if cancel_handle is not None:
+                        cancel_handle.raise_if_cancelled()
                     if not has_started_generating:
                         logger.info("LLM 开始生成响应...")
                         has_started_generating = True
@@ -250,6 +257,8 @@ class AgentRuntime:
 
             except asyncio.CancelledError:
                 logger.warning("Agent 流式任务被客户端取消。")
+                if cancel_handle is not None:
+                    cancel_handle.kill_active_queries()
                 raise
             except Exception as e:
                 logger.error(f"Agent 流式执行异常: {e}")

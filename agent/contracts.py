@@ -39,6 +39,7 @@ class ExecutionStatus(str, Enum):
     SQL_GENERATION_FAILED = "SQL_GENERATION_FAILED"
     EXECUTION_FAILED = "EXECUTION_FAILED"
     TIMEOUT = "TIMEOUT"
+    CANCELLED = "CANCELLED"
 
 
 class ExecutionStep(str, Enum):

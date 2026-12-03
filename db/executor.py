@@ -5,6 +5,7 @@
 
 from sqlalchemy import text
 from agent.budget import get_current_trace_id
+from agent.cancellation import get_current_cancellation_handle
 from db.engine import engine
 from security.context import ActiveResultMeta, get_current_user_context, record_active_result
 from security.data_masking import get_data_masker
@@ -52,9 +53,23 @@ def execute_query(sql_query: str, max_rows: int = 20) -> str:
 
     safe_sql = ensure_select_limit(sql_query, default_limit=max(max_rows, 50))
 
-    # 2. 执行查询（带 MySQL 语句级超时保护）
+    # 2. 执行查询（带 MySQL 语句级超时保护 + CONNECTION_ID 取消登记）
+    cancel_handle = get_current_cancellation_handle()
+    if cancel_handle is not None and cancel_handle.is_cancelled:
+        _log_sql_audit(safe_sql, status="cancelled")
+        return "查询已被用户取消。"
+
+    conn_id: int | None = None
     try:
         with engine.connect() as connection:
+            if cancel_handle is not None:
+                try:
+                    raw_cid = connection.execute(text("SELECT CONNECTION_ID()")).scalar()
+                    if raw_cid is not None:
+                        conn_id = int(raw_cid)
+                        cancel_handle.register_connection(conn_id)
+                except Exception:
+                    conn_id = None
             try:
                 connection.execute(text("SET SESSION max_execution_time = 5000"))
             except Exception:
@@ -95,6 +110,13 @@ def execute_query(sql_query: str, max_rows: int = 20) -> str:
             )
             return md_output
     except Exception as e:
+        if cancel_handle is not None and cancel_handle.is_cancelled:
+            logger.warning(f"SQL 执行因用户取消而中断: {e}")
+            _log_sql_audit(safe_sql, status="cancelled", error=str(e))
+            return "查询已被用户取消。"
         logger.error(f"SQL 执行错误: {e}")
         _log_sql_audit(safe_sql, status="error", error=str(e))
         return f"数据库错误: {str(e)}。请检查表名和字段名是否存在。"
+    finally:
+        if cancel_handle is not None and conn_id is not None:
+            cancel_handle.unregister_connection(conn_id)

@@ -23,6 +23,7 @@ from agent.budget import (
     bind_budget_tracker,
     get_current_budget_tracker,
 )
+from agent.cancellation import get_current_cancellation_handle
 from agent.context_builder import ContextBuilder
 from agent.contracts import ExecutionOutcome, IntentSpec, WorkflowNode
 from agent.execution_loop import QueryExecutionLoop
@@ -359,6 +360,10 @@ class TextToSQLAgent:
         )
 
         while ctx.node != WorkflowNode.END:
+            cancel_handle = get_current_cancellation_handle()
+            if cancel_handle is not None:
+                cancel_handle.raise_if_cancelled()
+
             if ctx.node == WorkflowNode.INIT_AND_FAST_GATE:
                 if not self.settings.enable_intent_router:
                     ctx.intent_spec = IntentSpec(

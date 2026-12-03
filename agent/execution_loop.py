@@ -16,6 +16,7 @@ from loguru import logger
 from pydantic import BaseModel
 
 from agent.budget import get_current_budget_tracker, get_current_trace_id
+from agent.cancellation import get_current_cancellation_handle
 from agent.context_builder import ContextBuilder
 from agent.contracts import (
     ExecutionErrorType,
@@ -271,6 +272,10 @@ class QueryExecutionLoop:
             return
 
         for turn in range(state.max_iterations):
+            cancel_handle = get_current_cancellation_handle()
+            if cancel_handle is not None:
+                cancel_handle.raise_if_cancelled()
+
             state.iteration = turn + 1
             logger.info(
                 f"LOOP2 | trace_id={get_current_trace_id() or '-'} iter={state.iteration}/{state.max_iterations} step={state.current_step.value}"
@@ -285,6 +290,8 @@ class QueryExecutionLoop:
                 tool_calls_dict: dict[int, dict] = {}
 
                 async for chunk in response:
+                    if cancel_handle is not None:
+                        cancel_handle.raise_if_cancelled()
                     delta = chunk.choices[0].delta
                     if delta.content is not None:
                         current_content += delta.content
@@ -417,6 +424,17 @@ class QueryExecutionLoop:
 
             except asyncio.CancelledError:
                 logger.warning("Loop 2 流式任务被客户端取消。")
+                if cancel_handle is not None:
+                    cancel_handle.kill_active_queries()
+                _emit_outcome(
+                    ExecutionOutcome(
+                        status=ExecutionStatus.CANCELLED,
+                        final_sql=state.generated_sql,
+                        error_detail="请求已被用户取消",
+                        trace_summary=state.retry_history,
+                        messages=messages,
+                    )
+                )
                 raise
             except BudgetExceededError as e:
                 logger.warning(

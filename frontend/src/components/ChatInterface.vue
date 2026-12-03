@@ -9,6 +9,8 @@ const messages = ref([
 ])
 const inputMessage = ref('')
 const isLoading = ref(false)
+const isStopping = ref(false)
+const abortController = ref(null)
 const chatContainer = ref(null)
 const sessionId = ref(null)
 
@@ -79,6 +81,28 @@ const loadSession = async (sid) => {
 
 defineExpose({ startNewChat, loadSession })
 
+const stopGeneration = async () => {
+  if (!isLoading.value || isStopping.value) return
+  isStopping.value = true
+  const sid = sessionId.value
+  if (sid) {
+    try {
+      await fetch(`http://localhost:8000/api/chat/${sid}/cancel`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${localStorage.getItem('token')}`
+        }
+      })
+    } catch (e) {
+      // 即使显式 cancel 请求失败，仍继续通过 AbortController 断连触发后端中止
+      console.warn('Cancel request warning:', e)
+    }
+  }
+  if (abortController.value) {
+    abortController.value.abort()
+  }
+}
+
 const sendMessage = async () => {
   const content = inputMessage.value.trim()
   if (!content || isLoading.value) return
@@ -87,6 +111,9 @@ const sendMessage = async () => {
   messages.value.push({ role: 'user', content, createdAt: new Date().toISOString() })
   inputMessage.value = ''
   isLoading.value = true
+  isStopping.value = false
+  const controller = new AbortController()
+  abortController.value = controller
   scrollToBottom()
 
   // 2. 预先添加一个空的 agent 气泡，用于容纳流式输出
@@ -105,7 +132,8 @@ const sendMessage = async () => {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${localStorage.getItem('token')}`
       },
-      body: JSON.stringify(requestBody)
+      body: JSON.stringify(requestBody),
+      signal: controller.signal
     })
 
     if (!response.ok) {
@@ -157,6 +185,13 @@ const sendMessage = async () => {
             } else if (dataObj.event === 'error') {
               messages.value[lastIdx].content += `\n**[Error]** ${dataObj.data}`
               scrollToBottom()
+            } else if (dataObj.event === 'cancelled') {
+              if (!messages.value[lastIdx].content) {
+                messages.value[lastIdx].content = '已停止生成。'
+              } else {
+                messages.value[lastIdx].content += '\n\n*[已停止生成]*'
+              }
+              scrollToBottom()
             } else if (dataObj.event === 'done') {
               // 流结束：记录服务端生成时间戳
               messages.value[lastIdx].createdAt = dataObj.ts || new Date().toISOString()
@@ -169,20 +204,30 @@ const sendMessage = async () => {
       }
     }
   } catch (error) {
-    if (agentMessage.content === '') {
-       agentMessage.role = 'error'
-       agentMessage.content = `请求失败: ${error.message}`
+    const lastIdx = messages.value.length - 1
+    const targetMsg = lastIdx >= 0 ? messages.value[lastIdx] : agentMessage
+    if (error.name === 'AbortError') {
+      if (!targetMsg.content) {
+        targetMsg.content = '已停止生成。'
+      } else if (!targetMsg.content.includes('[已停止生成]')) {
+        targetMsg.content += '\n\n*[已停止生成]*'
+      }
+    } else if (targetMsg.content === '') {
+       targetMsg.role = 'error'
+       targetMsg.content = `请求失败: ${error.message}`
     } else {
-       agentMessage.content += `\n\n*(网络连接中断: ${error.message})*`
+       targetMsg.content += `\n\n*(网络连接中断: ${error.message})*`
     }
-    if (!agentMessage.createdAt) {
-       agentMessage.createdAt = new Date().toISOString()
+    if (!targetMsg.createdAt) {
+       targetMsg.createdAt = new Date().toISOString()
     }
   } finally {
     const lastIdx = messages.value.length - 1
     if (lastIdx >= 0 && messages.value[lastIdx].role === 'agent' && !messages.value[lastIdx].createdAt) {
       messages.value[lastIdx].createdAt = new Date().toISOString()
     }
+    abortController.value = null
+    isStopping.value = false
     isLoading.value = false
     scrollToBottom()
     emit('message-sent') // 通知父组件刷新侧边栏列表
@@ -212,7 +257,18 @@ const sendMessage = async () => {
           placeholder="输入你的问题..." 
           :disabled="isLoading"
         />
-        <button @click="sendMessage" :disabled="!inputMessage.trim() || isLoading">
+        <button
+          v-if="isLoading"
+          class="stop-btn"
+          @click="stopGeneration"
+          :disabled="isStopping"
+          title="停止生成"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="6" y="6" width="12" height="12" rx="2"/>
+          </svg>
+        </button>
+        <button v-else @click="sendMessage" :disabled="!inputMessage.trim()">
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
             <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
           </svg>
@@ -290,6 +346,14 @@ button:hover:not(:disabled) {
 button:disabled {
   color: #ccc;
   cursor: not-allowed;
+}
+
+button.stop-btn {
+  color: #d93025;
+}
+
+button.stop-btn:hover:not(:disabled) {
+  background: #fce8e6;
 }
 
 .disclaimer {

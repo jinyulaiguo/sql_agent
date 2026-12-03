@@ -1,15 +1,21 @@
 """对话流式接口路由"""
 
+import asyncio
 from datetime import datetime
 import json
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from loguru import logger
 
 from agent.base_agent import get_agent
 from agent.budget import BudgetPolicy, BudgetTracker, bind_budget_tracker
+from agent.cancellation import (
+    CancellationHandle,
+    bind_cancellation_handle,
+    get_cancellation_registry,
+)
 from agent.tracing import SpanType, bind_trace_session_id, start_span
 from config.settings import get_settings
 from db.message_log_store import message_log_store
@@ -37,9 +43,32 @@ from services.session_service import (
 router = APIRouter(tags=["chat"])
 
 
+async def _run_shielded(coro, timeout_seconds: float = 5.0) -> None:
+    """在外部 task.cancel() 反复触发时仍保证关键清理协程执行完毕。"""
+    cleanup_task = asyncio.ensure_future(coro)
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    while not cleanup_task.done():
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            logger.warning("屏蔽清理任务超时，停止等待")
+            break
+        try:
+            await asyncio.wait_for(asyncio.shield(cleanup_task), timeout=remaining)
+        except asyncio.CancelledError:
+            continue
+        except TimeoutError:
+            logger.warning("屏蔽清理任务超时，停止等待")
+            break
+    if cleanup_task.done() and not cleanup_task.cancelled():
+        exc = cleanup_task.exception()
+        if exc is not None:
+            raise exc
+
+
 @router.post("/api/chat")
 async def chat_endpoint(
     request: ChatRequest,
+    http_request: Request,
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -87,13 +116,41 @@ async def chat_endpoint(
 
     user_ctx = build_user_context_from_user(current_user)
     tracker = BudgetTracker(policy=BudgetPolicy.from_settings(get_settings()))
+    cancel_handle = CancellationHandle()
 
     async def stream_generator():
+        current_task = asyncio.current_task()
+        registry = get_cancellation_registry()
+        if current_task is not None:
+            registry.register(session_id, current_user.id, current_task, cancel_handle)
+
+        async def _watch_disconnect() -> None:
+            if http_request is None:
+                return
+            try:
+                while not cancel_handle.is_cancelled:
+                    if await http_request.is_disconnected():
+                        logger.warning(f"检测到客户端 HTTP 断连，触发人工终止 [{session_id}]")
+                        cancel_handle.cancel()
+                        if current_task is not None and not current_task.done():
+                            current_task.cancel()
+                        break
+                    await asyncio.sleep(0.25)
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug(f"断连监听退出 [{session_id}]: {exc}")
+
+        watcher_task = (
+            asyncio.create_task(_watch_disconnect()) if http_request is not None else None
+        )
+
         with (
             bind_user_context(user_ctx),
             bind_incoming_active_result(active_result),
             bind_incoming_pending_intent(pending_intent),
             bind_budget_tracker(tracker),
+            bind_cancellation_handle(cancel_handle),
             bind_trace_session_id(session_id),
             start_span(
                 SpanType.WORKFLOW,
@@ -105,10 +162,13 @@ async def chat_endpoint(
                 },
             ) as root_span,
         ):
+            termination_status = "completed"
+            pending_assistant_text = ""
+            messages = None
             try:
                 yield f'data: {{"event": "session", "data": "{session_id}"}}\n\n'
 
-                # 实时沉淀会话元数据与本轮用户输入，即使后续异常中断也不丢进度
+                # 实时沉淀会话元数据与本轮用户输入，即使后续异常或人工取消也不丢进度
                 try:
                     await aensure_session_metadata(session_id, current_user.id, request.message)
                     await message_log_store.aappend_message(
@@ -117,18 +177,28 @@ async def chat_endpoint(
                 except Exception as e:
                     logger.error(f"初始化会话元数据或追加用户消息失败 [{session_id}]: {e}")
 
-                messages = None
                 try:
                     async for chunk_str in get_agent().stream_run(request.message, history=history):
+                        if cancel_handle.is_cancelled:
+                            raise asyncio.CancelledError("请求已被用户取消")
                         try:
                             chunk_data = json.loads(chunk_str)
                             event_name = chunk_data.get("event")
-                            if event_name == "message_append":
+                            if event_name == "content":
+                                pending_assistant_text += str(chunk_data.get("data") or "")
+                            elif event_name == "discard_turn_content":
+                                pending_assistant_text = ""
+                            elif event_name == "error":
+                                termination_status = "error"
+                            elif event_name == "message_append":
                                 msg_payload = chunk_data.get("data")
                                 if isinstance(msg_payload, dict):
+                                    if msg_payload.get("role") == "assistant":
+                                        pending_assistant_text = ""
                                     await message_log_store.aappend_message(session_id, msg_payload)
                                 continue
-                            if event_name == "final_messages":
+                            elif event_name == "final_messages":
+                                pending_assistant_text = ""
                                 messages = chunk_data.get("data")
                                 continue
                         except Exception:
@@ -136,29 +206,59 @@ async def chat_endpoint(
                         yield f"data: {chunk_str}\n\n"
                 except StopAsyncIteration:
                     pass
+                except asyncio.CancelledError:
+                    termination_status = "cancelled"
+                    cancel_handle.cancel()
+                    logger.warning(f"对话流式生成被人工终止 [{session_id}]")
                 except Exception as e:
+                    termination_status = "error"
                     logger.error(f"流式分发过程中发生错误: {e}")
                     yield 'data: {"event": "error", "data": "系统内部错误"}\n\n'
 
-                if messages:
-                    await aupdate_session_cache_and_touch(
-                        session_id=session_id,
-                        user_id=current_user.id,
-                        first_message=request.message,
-                        messages=messages,
-                    )
-                new_result_meta = get_recorded_active_result()
-                if new_result_meta is not None:
-                    await session_store.aset_result_meta(
-                        session_id, new_result_meta.to_dict()
-                    )
-                pending_action = get_pending_intent_action()
-                if pending_action is not None:
-                    act, payload = pending_action
-                    if act == "set" and payload is not None:
-                        await session_store.aset_pending_intent(session_id, payload)
-                    elif act == "clear":
-                        await session_store.aclear_pending_intent(session_id)
+                async def _finalize_session_state() -> None:
+                    # 若人工取消时已有部分输出文本未落盘，补充 [已停止生成] 标记后持久化，保证上下文连贯
+                    if termination_status == "cancelled" and pending_assistant_text.strip():
+                        partial_msg = {
+                            "role": "assistant",
+                            "content": f"{pending_assistant_text}\n\n[已停止生成]",
+                        }
+                        try:
+                            await message_log_store.aappend_message(session_id, partial_msg)
+                        except Exception as e:
+                            logger.warning(f"写入人工终止部分回复失败 [{session_id}]: {e}")
+
+                    if messages:
+                        await aupdate_session_cache_and_touch(
+                            session_id=session_id,
+                            user_id=current_user.id,
+                            first_message=request.message,
+                            messages=messages,
+                        )
+                    elif termination_status == "cancelled":
+                        persisted = await message_log_store.aread_messages(session_id)
+                        if persisted:
+                            await aupdate_session_cache_and_touch(
+                                session_id=session_id,
+                                user_id=current_user.id,
+                                first_message=request.message,
+                                messages=persisted,
+                            )
+
+                    if termination_status != "cancelled":
+                        new_result_meta = get_recorded_active_result()
+                        if new_result_meta is not None:
+                            await session_store.aset_result_meta(
+                                session_id, new_result_meta.to_dict()
+                            )
+                        pending_action = get_pending_intent_action()
+                        if pending_action is not None:
+                            act, payload = pending_action
+                            if act == "set" and payload is not None:
+                                await session_store.aset_pending_intent(session_id, payload)
+                            elif act == "clear":
+                                await session_store.aclear_pending_intent(session_id)
+
+                await _run_shielded(_finalize_session_state())
 
                 summary = tracker.to_summary_dict()
                 root_span.set_attributes(
@@ -167,23 +267,61 @@ async def chat_endpoint(
                         "llm_calls": summary["llm_calls"],
                         "tool_calls": summary["tool_calls"],
                         "exceeded_dimension": summary["exceeded_dimension"],
+                        "termination_status": termination_status,
                     }
                 )
                 logger.info(
                     f"TRACE_SUMMARY | trace_id={summary['trace_id']} session_id={session_id} "
-                    f"elapsed_ms={summary['elapsed_ms']} iterations={summary['iterations']} "
-                    f"llm_calls={summary['llm_calls']} tool_calls={summary['tool_calls']} "
-                    f"total_tokens={summary['total_tokens']} cost_usd={summary['estimated_cost_usd']} "
-                    f"exceeded={summary['exceeded_dimension']}"
+                    f"status={termination_status} elapsed_ms={summary['elapsed_ms']} "
+                    f"iterations={summary['iterations']} llm_calls={summary['llm_calls']} "
+                    f"tool_calls={summary['tool_calls']} total_tokens={summary['total_tokens']} "
+                    f"cost_usd={summary['estimated_cost_usd']} exceeded={summary['exceeded_dimension']}"
                 )
-                done_payload = {
-                    "event": "done",
-                    "ts": datetime.now().isoformat(timespec="seconds"),
-                    "trace_id": summary["trace_id"],
-                    "usage": summary,
-                }
-                yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
+
+                client_disconnected = False
+                if termination_status == "cancelled" and http_request is not None:
+                    try:
+                        client_disconnected = await http_request.is_disconnected()
+                    except Exception:
+                        client_disconnected = True
+
+                if not client_disconnected:
+                    if termination_status == "cancelled":
+                        yield f'data: {json.dumps({"event": "cancelled", "data": "已停止生成"}, ensure_ascii=False)}\n\n'
+                    done_payload = {
+                        "event": "done",
+                        "status": termination_status,
+                        "ts": datetime.now().isoformat(timespec="seconds"),
+                        "trace_id": summary["trace_id"],
+                        "usage": summary,
+                    }
+                    yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
             finally:
-                await session_store.arelease_session_lock(session_id, lock_token)
+                if watcher_task is not None and not watcher_task.done():
+                    watcher_task.cancel()
+                if current_task is not None:
+                    registry.unregister(session_id, current_task)
+                await _run_shielded(
+                    session_store.arelease_session_lock(session_id, lock_token)
+                )
 
     return StreamingResponse(stream_generator(), media_type="text/event-stream")
+
+
+@router.post("/api/chat/{session_id}/cancel")
+async def cancel_chat_endpoint(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    """显式取消指定会话正在运行的流式生成与 SQL 查询。"""
+    try:
+        await acheck_session_ownership(session_id, current_user.id)
+    except SessionOwnershipError:
+        raise HTTPException(status_code=403, detail="无权操作该会话")
+
+    outcome = get_cancellation_registry().cancel_session(session_id, current_user.id)
+    if outcome == "forbidden":
+        raise HTTPException(status_code=403, detail="无权操作该会话")
+    if outcome == "cancelled":
+        return {"status": "cancelled", "session_id": session_id}
+    return {"status": "idle", "session_id": session_id}

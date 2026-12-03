@@ -14,6 +14,7 @@ import anyio
 from loguru import logger
 from pydantic import BaseModel, ValidationError
 
+from agent.cancellation import get_current_cancellation_handle
 from agent.tracing import SpanType, start_span
 
 
@@ -130,7 +131,17 @@ class ToolRegistry:
                 if result_str.startswith("错误:"):
                     tool_span.mark_error(result_str, status="blocked")
                 return result_str, kwargs, False
+            except asyncio.CancelledError:
+                cancel_handle = get_current_cancellation_handle()
+                if cancel_handle is not None:
+                    cancel_handle.kill_active_queries()
+                tool_span.mark_error("工具执行被取消", status="cancelled")
+                logger.warning(f"🛑 工具 {name} 因请求取消而中止")
+                raise
             except TimeoutError:
+                cancel_handle = get_current_cancellation_handle()
+                if cancel_handle is not None and name == "execute_sql_tool":
+                    cancel_handle.kill_active_queries()
                 err_msg = f"工具执行超时（>{timeout_seconds}s），请简化查询或拆分子步骤后重试。"
                 logger.error(f"⏱️ 工具 {name} 执行超时 (>{timeout_seconds}s)")
                 tool_span.mark_error(err_msg, status="timeout")
