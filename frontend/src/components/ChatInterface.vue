@@ -10,6 +10,7 @@ const messages = ref([
 const inputMessage = ref('')
 const isLoading = ref(false)
 const isStopping = ref(false)
+const canResume = ref(false)
 const abortController = ref(null)
 const chatContainer = ref(null)
 const sessionId = ref(null)
@@ -23,6 +24,7 @@ const scrollToBottom = async () => {
 
 const startNewChat = () => {
   sessionId.value = null
+  canResume.value = false
   messages.value = [
     { role: 'agent', content: '你好！新的对话已开始。请问有什么问题？' }
   ]
@@ -30,6 +32,7 @@ const startNewChat = () => {
 
 const loadSession = async (sid) => {
   sessionId.value = sid
+  canResume.value = false
   isLoading.value = true
   const token = localStorage.getItem('token')
   try {
@@ -106,10 +109,19 @@ const stopGeneration = async () => {
 const sendMessage = async () => {
   const content = inputMessage.value.trim()
   if (!content || isLoading.value) return
+  inputMessage.value = ''
+  await streamChatRequest(content, false)
+}
 
+const resumeGeneration = async () => {
+  if (!canResume.value || isLoading.value) return
+  await streamChatRequest('继续执行', true)
+}
+
+const streamChatRequest = async (content, isResume = false) => {
   // 1. 添加用户提问
   messages.value.push({ role: 'user', content, createdAt: new Date().toISOString() })
-  inputMessage.value = ''
+  canResume.value = false
   isLoading.value = true
   isStopping.value = false
   const controller = new AbortController()
@@ -121,7 +133,7 @@ const sendMessage = async () => {
   messages.value.push(agentMessage)
 
   try {
-    const requestBody = { message: content }
+    const requestBody = { message: content, resume: isResume }
     if (sessionId.value) {
       requestBody.session_id = sessionId.value
     }
@@ -191,10 +203,16 @@ const sendMessage = async () => {
               } else {
                 messages.value[lastIdx].content += '\n\n*[已停止生成]*'
               }
+              if (dataObj.resumable !== false) {
+                canResume.value = true
+              }
               scrollToBottom()
             } else if (dataObj.event === 'done') {
               // 流结束：记录服务端生成时间戳
               messages.value[lastIdx].createdAt = dataObj.ts || new Date().toISOString()
+              if (dataObj.resumable) {
+                canResume.value = true
+              }
               break
             }
           } catch (e) {
@@ -212,6 +230,7 @@ const sendMessage = async () => {
       } else if (!targetMsg.content.includes('[已停止生成]')) {
         targetMsg.content += '\n\n*[已停止生成]*'
       }
+      canResume.value = true
     } else if (targetMsg.content === '') {
        targetMsg.role = 'error'
        targetMsg.content = `请求失败: ${error.message}`
@@ -246,6 +265,11 @@ const sendMessage = async () => {
         :content="msg.content"
         :created-at="msg.createdAt || ''"
       />
+      <div v-if="canResume && !isLoading" class="resume-bar">
+        <button class="resume-btn" @click="resumeGeneration">
+          ↻ 继续执行
+        </button>
+      </div>
     </div>
 
     <div class="input-area">
@@ -354,6 +378,26 @@ button.stop-btn {
 
 button.stop-btn:hover:not(:disabled) {
   background: #fce8e6;
+}
+
+.resume-bar {
+  display: flex;
+  justify-content: flex-start;
+  padding: 4px 0 12px 44px;
+}
+
+button.resume-btn {
+  border-radius: 16px;
+  padding: 6px 14px;
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: #1a73e8;
+  background: #e8f0fe;
+  border: 1px solid #d2e3fc;
+}
+
+button.resume-btn:hover {
+  background: #d2e3fc;
 }
 
 .disclaimer {

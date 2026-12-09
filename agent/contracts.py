@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import time
 from enum import Enum
 from typing import Any, Literal
+import uuid
 
 from pydantic import BaseModel, Field
 
@@ -124,3 +126,30 @@ class ExecutionOutcome(BaseModel):
     error_detail: str = ""
     trace_summary: list[dict[str, Any]] = Field(default_factory=list)
     messages: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class BreakpointType(str, Enum):
+    """断点续跑的中断原因分类"""
+
+    USER_CANCELLED = "USER_CANCELLED"
+    TIMEOUT = "TIMEOUT"
+    BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+    EXECUTION_ERROR = "EXECUTION_ERROR"
+
+
+class ExecutionCheckpoint(BaseModel):
+    """Loop 2 执行检查点快照（用于长流程中断后的精确断点续跑）"""
+
+    run_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
+    breakpoint_type: BreakpointType = BreakpointType.EXECUTION_ERROR
+    workflow_node: WorkflowNode = WorkflowNode.EXECUTION_LOOP
+    intent_spec: IntentSpec
+    execution_state: QueryExecutionState
+    active_messages: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: float = Field(default_factory=time.time)
+
+    def is_expired(self, ttl_seconds: int) -> bool:
+        """检查断点快照是否已超过有效时效。"""
+        if ttl_seconds <= 0:
+            return False
+        return (time.time() - self.created_at) > ttl_seconds

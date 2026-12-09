@@ -24,6 +24,7 @@ from agent.budget import (
     get_current_budget_tracker,
 )
 from agent.cancellation import get_current_cancellation_handle
+from agent.checkpoint import get_incoming_checkpoint
 from agent.context_builder import ContextBuilder
 from agent.contracts import ExecutionOutcome, IntentSpec, WorkflowNode
 from agent.execution_loop import QueryExecutionLoop
@@ -350,6 +351,8 @@ class TextToSQLAgent:
             context_builder=self.context_builder,
         )
 
+        incoming_checkpoint = get_incoming_checkpoint()
+
         ctx = WorkflowContext(
             user_query=user_query,
             history=history,
@@ -365,6 +368,18 @@ class TextToSQLAgent:
                 cancel_handle.raise_if_cancelled()
 
             if ctx.node == WorkflowNode.INIT_AND_FAST_GATE:
+                if incoming_checkpoint is not None:
+                    ctx.intent_spec = incoming_checkpoint.intent_spec
+                    yield json.dumps(
+                        {
+                            "event": "thought",
+                            "data": f"正在从第 {incoming_checkpoint.execution_state.iteration} 步断点恢复执行...",
+                        },
+                        ensure_ascii=False,
+                    )
+                    ctx.node = WorkflowNode.EXECUTION_LOOP
+                    continue
+
                 if not self.settings.enable_intent_router:
                     ctx.intent_spec = IntentSpec(
                         original_question=ctx.user_query,
@@ -537,11 +552,17 @@ class TextToSQLAgent:
                 def _capture_outcome(outcome: ExecutionOutcome) -> None:
                     ctx.execution_outcome = outcome
 
-                async for raw_event in execution_loop.stream_execute(
-                    intent=ctx.intent_spec,
-                    history=ctx.history,
-                    on_outcome=_capture_outcome,
-                ):
+                resume_cp = incoming_checkpoint
+                incoming_checkpoint = None
+                exec_kwargs: dict[str, Any] = {
+                    "intent": ctx.intent_spec,
+                    "history": ctx.history,
+                    "on_outcome": _capture_outcome,
+                }
+                if resume_cp is not None:
+                    exec_kwargs["resume_checkpoint"] = resume_cp
+
+                async for raw_event in execution_loop.stream_execute(**exec_kwargs):
                     if assumed_scope:
                         try:
                             ev = json.loads(raw_event)

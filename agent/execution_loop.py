@@ -11,20 +11,29 @@ import asyncio
 import json
 import re
 from typing import AsyncGenerator, Callable
+import uuid
 
 from loguru import logger
 from pydantic import BaseModel
 
 from agent.budget import get_current_budget_tracker, get_current_trace_id
 from agent.cancellation import get_current_cancellation_handle
+from agent.checkpoint import (
+    record_checkpoint_clear,
+    record_checkpoint_save,
+    repair_checkpoint_messages,
+)
 from agent.context_builder import ContextBuilder
 from agent.contracts import (
+    BreakpointType,
+    ExecutionCheckpoint,
     ExecutionErrorType,
     ExecutionOutcome,
     ExecutionStatus,
     ExecutionStep,
     IntentSpec,
     QueryExecutionState,
+    WorkflowNode,
 )
 from agent.runtime import AgentRuntime
 from agent.state import AgentState
@@ -248,20 +257,48 @@ class QueryExecutionLoop:
         intent: IntentSpec,
         history: list[dict] | None = None,
         on_outcome: Callable[[ExecutionOutcome], None] | None = None,
+        resume_checkpoint: ExecutionCheckpoint | None = None,
     ) -> AsyncGenerator[str, None]:
-        """执行 Loop 2（阶段一：单查询有界状态循环 + 定向诊断恢复）。"""
-        runtime_query = self.build_contract_prompt(intent)
-        messages = self.context_builder.build_messages(runtime_query, history=history)
-        state = QueryExecutionState(
-            intent=intent,
-            max_iterations=self.max_iterations,
-            max_same_error_repeat=self.max_same_error_repeat,
-        )
+        """执行 Loop 2（阶段一：单查询有界状态循环 + 定向诊断恢复 + 断点续跑）。"""
+        if resume_checkpoint is not None:
+            messages = repair_checkpoint_messages(resume_checkpoint)
+            state = resume_checkpoint.execution_state.model_copy(deep=True)
+            start_turn = state.iteration
+            if start_turn >= state.max_iterations - 2:
+                state.max_iterations = start_turn + 4
+            run_id = resume_checkpoint.run_id
+            logger.info(
+                f"LOOP2_RESUME | run_id={run_id} from_iter={start_turn} max_iter={state.max_iterations} "
+                f"fetched_tables={state.fetched_tables}"
+            )
+        else:
+            runtime_query = self.build_contract_prompt(intent)
+            messages = self.context_builder.build_messages(runtime_query, history=history)
+            state = QueryExecutionState(
+                intent=intent,
+                max_iterations=self.max_iterations,
+                max_same_error_repeat=self.max_same_error_repeat,
+            )
+            start_turn = 0
+            run_id = uuid.uuid4().hex[:12]
+
         tools_schema = self.runtime.tool_registry.to_openai_tools()
 
         def _emit_outcome(outcome: ExecutionOutcome) -> None:
             if on_outcome is not None:
                 on_outcome(outcome)
+
+        def _save_checkpoint(bp_type: BreakpointType) -> None:
+            record_checkpoint_save(
+                ExecutionCheckpoint(
+                    run_id=run_id,
+                    breakpoint_type=bp_type,
+                    workflow_node=WorkflowNode.EXECUTION_LOOP,
+                    intent_spec=state.intent,
+                    execution_state=state.model_copy(deep=True),
+                    active_messages=list(messages),
+                )
+            )
 
         # 兼容测试中直接 Mock runtime.stream_run 的场景
         if type(self.runtime).stream_run is not self.runtime.stream_run.__func__ if hasattr(self.runtime.stream_run, "__func__") else True:
@@ -271,7 +308,7 @@ class QueryExecutionLoop:
             _emit_outcome(ExecutionOutcome(status=ExecutionStatus.SUCCEEDED, messages=messages))
             return
 
-        for turn in range(state.max_iterations):
+        for turn in range(start_turn, state.max_iterations):
             cancel_handle = get_current_cancellation_handle()
             if cancel_handle is not None:
                 cancel_handle.raise_if_cancelled()
@@ -312,6 +349,8 @@ class QueryExecutionLoop:
                     assistant_message["content"] = None
                     messages.append(assistant_message)
                     yield json.dumps({"event": "message_append", "data": assistant_message}, ensure_ascii=False)
+                    # Checkpoint 点 A：工具执行前保存现场（防慢 SQL 卡死或被强杀丢失）
+                    _save_checkpoint(BreakpointType.EXECUTION_ERROR)
 
                     for tc in tool_calls:
                         fn_name = tc["function"]["name"]
@@ -393,6 +432,10 @@ class QueryExecutionLoop:
                         yield json.dumps({"event": "message_append", "data": tool_msg}, ensure_ascii=False)
 
                     if should_abort_status is not None:
+                        if should_abort_status == ExecutionStatus.TIMEOUT:
+                            _save_checkpoint(BreakpointType.TIMEOUT)
+                        else:
+                            record_checkpoint_clear()
                         _emit_outcome(
                             ExecutionOutcome(
                                 status=should_abort_status,
@@ -404,9 +447,12 @@ class QueryExecutionLoop:
                         )
                         yield json.dumps({"event": "error", "data": abort_message}, ensure_ascii=False)
                         return
+                    # Checkpoint 点 B：批工具执行完成且状态已更新，刷新现场快照
+                    _save_checkpoint(BreakpointType.EXECUTION_ERROR)
                     continue
 
-                # 无更多 tool_calls -> 产出最终答复
+                # 无更多 tool_calls -> 产出最终答复并清理检查点
+                record_checkpoint_clear()
                 messages.append(assistant_message)
                 yield json.dumps({"event": "message_append", "data": assistant_message}, ensure_ascii=False)
                 _emit_outcome(
@@ -426,6 +472,7 @@ class QueryExecutionLoop:
                 logger.warning("Loop 2 流式任务被客户端取消。")
                 if cancel_handle is not None:
                     cancel_handle.kill_active_queries()
+                _save_checkpoint(BreakpointType.USER_CANCELLED)
                 _emit_outcome(
                     ExecutionOutcome(
                         status=ExecutionStatus.CANCELLED,
@@ -441,6 +488,7 @@ class QueryExecutionLoop:
                     f"Loop 2 触及预算上限 [trace_id={e.trace_id or get_current_trace_id()} dimension={e.dimension}]: {e}"
                 )
                 err_msg = f"本次查询已达到单次预算上限（{e}），请缩小问题范围后重试。"
+                _save_checkpoint(BreakpointType.BUDGET_EXCEEDED)
                 _emit_outcome(
                     ExecutionOutcome(
                         status=ExecutionStatus.EXECUTION_FAILED,
@@ -455,6 +503,7 @@ class QueryExecutionLoop:
             except Exception as e:
                 logger.error(f"Loop 2 执行异常: {e}")
                 err_msg = "抱歉，处理您的问题时发生了内部错误，请稍后重试。"
+                _save_checkpoint(BreakpointType.EXECUTION_ERROR)
                 _emit_outcome(
                     ExecutionOutcome(
                         status=ExecutionStatus.EXECUTION_FAILED,
@@ -468,6 +517,7 @@ class QueryExecutionLoop:
                 return
 
         timeout_msg = "达到最大查询推理轮数，未能生成最终回答。"
+        _save_checkpoint(BreakpointType.EXECUTION_ERROR)
         _emit_outcome(
             ExecutionOutcome(
                 status=ExecutionStatus.EXECUTION_FAILED,

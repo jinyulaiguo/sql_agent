@@ -371,6 +371,40 @@ class SessionStore:
         except Exception as e:
             logger.error(f"异步清除待确认意图失败 [{session_id}]: {e}")
 
+    def _checkpoint_key(self, session_id: str) -> str:
+        return f"session_checkpoint:{session_id}"
+
+    async def aset_checkpoint(self, session_id: str, checkpoint_data: dict) -> None:
+        """异步缓存当前会话 Loop 2 断点快照（TTL 与历史时效配置对齐）。"""
+        ttl = get_settings().history_result_ttl_seconds
+        effective_ttl = ttl if ttl > 0 else self.ttl
+        try:
+            await self._get_async_client().setex(
+                self._checkpoint_key(session_id),
+                effective_ttl,
+                json.dumps(checkpoint_data, ensure_ascii=False),
+            )
+        except Exception as e:
+            logger.error(f"异步保存断点快照失败 [{session_id}]: {e}")
+
+    async def aget_checkpoint(self, session_id: str) -> dict | None:
+        """异步读取当前会话 Loop 2 断点快照。"""
+        try:
+            data = await self._get_async_client().get(self._checkpoint_key(session_id))
+            if data:
+                return json.loads(data)
+            return None
+        except Exception as e:
+            logger.error(f"异步读取断点快照失败 [{session_id}]: {e}")
+            return None
+
+    async def aclear_checkpoint(self, session_id: str) -> None:
+        """异步清除当前会话的断点快照。"""
+        try:
+            await self._get_async_client().delete(self._checkpoint_key(session_id))
+        except Exception as e:
+            logger.error(f"异步清除断点快照失败 [{session_id}]: {e}")
+
     async def asave_history(self, session_id: str, messages: list[dict]) -> None:
         """异步保存压缩后的会话历史到 Redis（带 TTL）。"""
         try:

@@ -16,6 +16,12 @@ from agent.cancellation import (
     bind_cancellation_handle,
     get_cancellation_registry,
 )
+from agent.checkpoint import (
+    bind_incoming_checkpoint,
+    get_checkpoint_action,
+    is_resume_phrase,
+)
+from agent.contracts import ExecutionCheckpoint
 from agent.tracing import SpanType, bind_trace_session_id, start_span
 from config.settings import get_settings
 from db.message_log_store import message_log_store
@@ -97,6 +103,9 @@ async def chat_endpoint(
     history = None
     active_result = None
     pending_intent = None
+    incoming_checkpoint: ExecutionCheckpoint | None = None
+    effective_message = request.message
+    checkpoint_expired_notice = ""
     try:
         if request.session_id:
             history = await aload_session_history_for_user(session_id, current_user.id)
@@ -110,6 +119,32 @@ async def chat_endpoint(
                 logger.info(f"历史结果缓存已超过有效时效，跳过 Branch B [{session_id}]")
                 active_result = None
             pending_intent = await session_store.aget_pending_intent(session_id)
+
+            raw_cp = await session_store.aget_checkpoint(session_id)
+            if raw_cp:
+                try:
+                    cp_obj = ExecutionCheckpoint.model_validate(raw_cp)
+                    wants_resume = bool(request.resume) or is_resume_phrase(request.message)
+                    if wants_resume:
+                        if cp_obj.is_expired(get_settings().history_result_ttl_seconds):
+                            await session_store.aclear_checkpoint(session_id)
+                            checkpoint_expired_notice = (
+                                "> **提示**：上次中断的查询结果已超过有效时效，正在为你重新发起查询。\n\n"
+                            )
+                            if is_resume_phrase(request.message) or request.resume:
+                                effective_message = cp_obj.intent_spec.original_question
+                            logger.info(f"断点快照已过期，转为重新查询 [{session_id}]")
+                        else:
+                            incoming_checkpoint = cp_obj
+                            logger.info(
+                                f"命中未过期断点快照 [{session_id}] run_id={cp_obj.run_id} "
+                                f"iter={cp_obj.execution_state.iteration} type={cp_obj.breakpoint_type.value}"
+                            )
+                    else:
+                        await session_store.aclear_checkpoint(session_id)
+                except Exception as cp_err:
+                    logger.warning(f"解析断点快照失败，已清理 [{session_id}]: {cp_err}")
+                    await session_store.aclear_checkpoint(session_id)
     except Exception:
         await session_store.arelease_session_lock(session_id, lock_token)
         raise
@@ -149,6 +184,7 @@ async def chat_endpoint(
             bind_user_context(user_ctx),
             bind_incoming_active_result(active_result),
             bind_incoming_pending_intent(pending_intent),
+            bind_incoming_checkpoint(incoming_checkpoint),
             bind_budget_tracker(tracker),
             bind_cancellation_handle(cancel_handle),
             bind_trace_session_id(session_id),
@@ -167,6 +203,8 @@ async def chat_endpoint(
             messages = None
             try:
                 yield f'data: {{"event": "session", "data": "{session_id}"}}\n\n'
+                if checkpoint_expired_notice:
+                    yield f'data: {json.dumps({"event": "content", "data": checkpoint_expired_notice}, ensure_ascii=False)}\n\n'
 
                 # 实时沉淀会话元数据与本轮用户输入，即使后续异常或人工取消也不丢进度
                 try:
@@ -178,7 +216,7 @@ async def chat_endpoint(
                     logger.error(f"初始化会话元数据或追加用户消息失败 [{session_id}]: {e}")
 
                 try:
-                    async for chunk_str in get_agent().stream_run(request.message, history=history):
+                    async for chunk_str in get_agent().stream_run(effective_message, history=history):
                         if cancel_handle.is_cancelled:
                             raise asyncio.CancelledError("请求已被用户取消")
                         try:
@@ -258,7 +296,22 @@ async def chat_endpoint(
                             elif act == "clear":
                                 await session_store.aclear_pending_intent(session_id)
 
+                    cp_action = get_checkpoint_action()
+                    if cp_action is not None:
+                        cp_act, cp_payload = cp_action
+                        if cp_act == "set" and cp_payload is not None:
+                            await session_store.aset_checkpoint(session_id, cp_payload)
+                        elif cp_act == "clear":
+                            await session_store.aclear_checkpoint(session_id)
+
                 await _run_shielded(_finalize_session_state())
+
+                cp_action_after = get_checkpoint_action()
+                resumable = bool(
+                    cp_action_after is not None
+                    and cp_action_after[0] == "set"
+                    and cp_action_after[1] is not None
+                )
 
                 summary = tracker.to_summary_dict()
                 root_span.set_attributes(
@@ -268,11 +321,12 @@ async def chat_endpoint(
                         "tool_calls": summary["tool_calls"],
                         "exceeded_dimension": summary["exceeded_dimension"],
                         "termination_status": termination_status,
+                        "resumable": resumable,
                     }
                 )
                 logger.info(
                     f"TRACE_SUMMARY | trace_id={summary['trace_id']} session_id={session_id} "
-                    f"status={termination_status} elapsed_ms={summary['elapsed_ms']} "
+                    f"status={termination_status} resumable={resumable} elapsed_ms={summary['elapsed_ms']} "
                     f"iterations={summary['iterations']} llm_calls={summary['llm_calls']} "
                     f"tool_calls={summary['tool_calls']} total_tokens={summary['total_tokens']} "
                     f"cost_usd={summary['estimated_cost_usd']} exceeded={summary['exceeded_dimension']}"
@@ -287,10 +341,11 @@ async def chat_endpoint(
 
                 if not client_disconnected:
                     if termination_status == "cancelled":
-                        yield f'data: {json.dumps({"event": "cancelled", "data": "已停止生成"}, ensure_ascii=False)}\n\n'
+                        yield f'data: {json.dumps({"event": "cancelled", "data": "已停止生成", "resumable": resumable}, ensure_ascii=False)}\n\n'
                     done_payload = {
                         "event": "done",
                         "status": termination_status,
+                        "resumable": resumable,
                         "ts": datetime.now().isoformat(timespec="seconds"),
                         "trace_id": summary["trace_id"],
                         "usage": summary,
