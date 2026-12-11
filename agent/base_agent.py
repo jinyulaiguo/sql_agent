@@ -47,6 +47,7 @@ from agent.tools import (
     get_schema_tool,
     list_tables_tool,
     read_history_tool_result_tool,
+    run_python_analysis_tool,
 )
 from config.settings import get_settings
 from rag.retriever import get_retriever
@@ -125,6 +126,17 @@ class EmitChartArgs(BaseModel):
     )
 
 
+class RunPythonAnalysisArgs(BaseModel):
+    dataset_ids: list[str] = Field(
+        ...,
+        description="List of existing dataset IDs (e.g. ['df_1', 'df_2']) to pass into the sandbox.",
+    )
+    python_code: str = Field(
+        ...,
+        description="Restricted pandas/numpy calculation code that assigns the final DataFrame to `result_df`.",
+    )
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """构建 Text-to-SQL 默认工具注册表。"""
     registry = ToolRegistry()
@@ -160,10 +172,19 @@ def build_default_tool_registry() -> ToolRegistry:
         name="emit_chart_tool",
         description=(
             "Bind an already-fetched dataset_id to a visualization chart for frontend rendering. "
-            "Use this ONLY after execute_sql_tool succeeds in chart mode."
+            "Use this ONLY after execute_sql_tool or run_python_analysis_tool succeeds in chart mode."
         ),
         args_schema=EmitChartArgs,
         func=emit_chart_tool,
+    )
+    registry.register(
+        name="run_python_analysis_tool",
+        description=(
+            "Run restricted pandas/numpy calculations (e.g., YoY/MoM growth, percentage share, multi-dataset merge) "
+            "on existing datasets (df_1, df_2...) in an isolated sandbox and store the result as a new dataset_id (py_1...)."
+        ),
+        args_schema=RunPythonAnalysisArgs,
+        func=run_python_analysis_tool,
     )
     return registry
 

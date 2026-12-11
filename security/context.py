@@ -260,11 +260,35 @@ class ChartCollector:
         return list(self._charts)
 
 
+class ExportCollector:
+    """请求级 CSV 导出元数据收集器（用于 >20 行结果自动下发 csv_export 事件）。"""
+
+    def __init__(self) -> None:
+        self._exports: list[dict[str, Any]] = []
+        self._emitted_count: int = 0
+
+    def add(self, export_meta: dict[str, Any]) -> None:
+        self._exports.append(export_meta)
+
+    def drain_new(self) -> list[dict[str, Any]]:
+        if self._emitted_count >= len(self._exports):
+            return []
+        new_items = self._exports[self._emitted_count :]
+        self._emitted_count = len(self._exports)
+        return list(new_items)
+
+    def all(self) -> list[dict[str, Any]]:
+        return list(self._exports)
+
+
 _dataset_registry_var: ContextVar[DatasetRegistry | None] = ContextVar(
     "current_dataset_registry", default=None
 )
 _chart_collector_var: ContextVar[ChartCollector | None] = ContextVar(
     "current_chart_collector", default=None
+)
+_export_collector_var: ContextVar[ExportCollector | None] = ContextVar(
+    "current_export_collector", default=None
 )
 
 
@@ -272,15 +296,19 @@ _chart_collector_var: ContextVar[ChartCollector | None] = ContextVar(
 def bind_execution_artifacts(
     registry: DatasetRegistry | None = None,
     collector: ChartCollector | None = None,
+    export_collector: ExportCollector | None = None,
 ) -> Iterator[tuple[DatasetRegistry, ChartCollector]]:
-    """在请求/Loop 2 作用域内绑定多数据集容器与图表收集器。"""
+    """在请求/Loop 2 作用域内绑定多数据集容器、图表收集器与 CSV 导出收集器。"""
     reg = registry if registry is not None else DatasetRegistry()
     col = collector if collector is not None else ChartCollector()
+    exp = export_collector if export_collector is not None else ExportCollector()
     t1 = _dataset_registry_var.set(reg)
     t2 = _chart_collector_var.set(col)
+    t3 = _export_collector_var.set(exp)
     try:
         yield reg, col
     finally:
+        _export_collector_var.reset(t3)
         _chart_collector_var.reset(t2)
         _dataset_registry_var.reset(t1)
 
@@ -291,6 +319,10 @@ def get_current_dataset_registry() -> DatasetRegistry | None:
 
 def get_current_chart_collector() -> ChartCollector | None:
     return _chart_collector_var.get()
+
+
+def get_current_export_collector() -> ExportCollector | None:
+    return _export_collector_var.get()
 
 
 def build_user_context_from_user(user: Any) -> UserContext:

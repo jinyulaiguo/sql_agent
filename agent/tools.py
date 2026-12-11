@@ -5,7 +5,9 @@
 """
 
 from typing import List, Optional
+import pandas as pd
 from agent.contracts import ChartArtifact
+from agent.sandbox import run_sandbox_code
 from agent.tracing import get_current_trace_session_id
 from config.settings import get_settings
 from db.message_log_store import message_log_store
@@ -253,4 +255,76 @@ def emit_chart_tool(
         f"图表已生成并推送前端: chart_id={artifact.chart_id}, type={artifact.chart_type}, "
         f"title={artifact.title!r}, x={artifact.x_field}, y={artifact.y_fields}, "
         f"data_points={len(rows)}。"
+    )
+
+
+def run_python_analysis_tool(
+    dataset_ids: List[str],
+    python_code: str,
+) -> str:
+    """
+    【受限沙箱计算工具】在隔离沙箱中对已查出的数据集（如 df_1, df_2）执行 pandas 精确计算
+    （适用于同比、环比、占比、多表对齐等），并将结果保存为新的 dataset_id（如 py_1）。
+
+    约定：
+    - 输入数据集直接以 dataset_id 同名变量注入（如 df_1, df_2，均为 pd.DataFrame）；
+    - 可用库仅限 pd (pandas)、np (numpy)、math；
+    - 必须将最终计算结果 DataFrame 赋值给变量 `result_df`。
+    """
+    registry = get_current_dataset_registry()
+    if registry is None:
+        return "错误: 当前执行上下文未启用数据集容器，无法运行沙箱计算。"
+
+    if not dataset_ids:
+        return f"错误: dataset_ids 不能为空。当前可用数据集: {list(registry.all().keys())}"
+
+    input_datasets: dict[str, list[dict]] = {}
+    inherited_masked: set[str] = set()
+    col_hints: list[str] = []
+
+    for raw_id in dataset_ids:
+        ds_id = (raw_id or "").strip()
+        ds = registry.get(ds_id)
+        if ds is None:
+            return (
+                f"错误: 未找到数据集 '{ds_id}'。"
+                f"当前可用数据集: {list(registry.all().keys())}"
+            )
+        input_datasets[ds_id] = ds.get("rows") or []
+        for mc in ds.get("masked_columns") or []:
+            inherited_masked.add(str(mc))
+        col_hints.append(f"{ds_id}.columns={ds.get('columns')}")
+
+    res = run_sandbox_code(python_code, input_datasets)
+    if not res.ok:
+        hint = "; ".join(col_hints)
+        return (
+            f"错误: 沙箱计算失败 ({res.error_type}): {res.error}\n"
+            f"提示: 请修正代码后重试（可用列信息: {hint}；必须将结果赋值给 result_df）。"
+        )
+
+    if not res.rows:
+        return "沙箱计算完成，但结果集为空（0 行）。请检查过滤条件或合并键。"
+
+    saved = registry.register(
+        source="python_sandbox",
+        sql="",
+        columns=res.columns,
+        masked_columns=sorted(inherited_masked),
+        rows=res.rows,
+        row_count=res.row_count,
+        is_truncated=res.is_truncated,
+    )
+
+    df_preview = pd.DataFrame(res.rows[:20], columns=res.columns)
+    md_preview = df_preview.to_markdown(index=False)
+    extra_hint = (
+        f"（当前仅展示前 20 行预览，完整计算结果已保存至 {saved['dataset_id']}）"
+        if res.row_count > 20
+        else ""
+    )
+    return (
+        f"{md_preview}\n\n"
+        f"[dataset_id={saved['dataset_id']}, rows={res.row_count}, "
+        f"columns={saved['columns']}]{extra_hint}"
     )

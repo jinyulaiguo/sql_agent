@@ -43,6 +43,7 @@ from security.context import (
     bind_execution_artifacts,
     get_current_chart_collector,
     get_current_dataset_registry,
+    get_current_export_collector,
     get_recorded_active_result,
 )
 
@@ -143,7 +144,10 @@ class QueryExecutionLoop:
                 "  </output_mode>"
             )
         context_parts.append(
-            "  <execution_rules>若当前授权表确实缺乏支撑目标指标的字段或查询无结果，请直接如实告知能力缺口或无匹配数据，严禁编造数值、口算或替换为无关指标。</execution_rules>"
+            "  <execution_rules>"
+            "1) 若当前授权表确实缺乏支撑目标指标的字段或查询无结果，请直接如实告知能力缺口或无匹配数据，严禁编造数值、口算或替换为无关指标。"
+            "2) 涉及同比、环比、占比、多查询结果合并等复杂二次计算时，请先用 execute_sql_tool 查出基础数据集（df_1, df_2...），再调用 run_python_analysis_tool 在沙箱中精确计算（严禁心算）。"
+            "</execution_rules>"
         )
 
         question = intent.rewritten_query or intent.original_question
@@ -328,7 +332,11 @@ class QueryExecutionLoop:
     ) -> AsyncGenerator[str, None]:
         """执行 Loop 2（阶段一：单查询有界状态循环 + 定向诊断恢复 + 断点续跑）。"""
         with ExitStack() as stack:
-            if get_current_dataset_registry() is None or get_current_chart_collector() is None:
+            if (
+                get_current_dataset_registry() is None
+                or get_current_chart_collector() is None
+                or get_current_export_collector() is None
+            ):
                 stack.enter_context(bind_execution_artifacts())
             async for ev in self._stream_execute_inner(
                 intent=intent,
@@ -394,6 +402,7 @@ class QueryExecutionLoop:
             return
 
         collector = get_current_chart_collector()
+        export_collector = get_current_export_collector()
         assert collector is not None
 
         for turn in range(start_turn, state.max_iterations):
@@ -509,6 +518,23 @@ class QueryExecutionLoop:
                             state.row_count = active_meta.row_count if active_meta else 0
                             state.last_error_signature = ""
                             state.same_error_count = 0
+                        elif fn_name == "run_python_analysis_tool":
+                            if is_error or str(result).startswith("错误:"):
+                                sig = f"SANDBOX:{result[:120]}"
+                                if sig == state.last_error_signature:
+                                    state.same_error_count += 1
+                                else:
+                                    state.last_error_signature = sig
+                                    state.same_error_count = 1
+                                if state.same_error_count >= state.max_same_error_repeat:
+                                    tool_content = (
+                                        f"{result}\n\n"
+                                        "[恢复提示] 沙箱连续出现相同错误，请停止继续重试沙箱计算；"
+                                        "若已有基础数据集（df_1 等），请直接基于基础数据集出图或总结，并如实说明未完成衍生计算。"
+                                    )
+                            else:
+                                state.last_error_signature = ""
+                                state.same_error_count = 0
 
                         tool_msg = {
                             "role": "tool",
@@ -521,6 +547,9 @@ class QueryExecutionLoop:
 
                     for chart_payload in collector.drain_new():
                         yield json.dumps({"event": "chart", "data": chart_payload}, ensure_ascii=False)
+                    if export_collector is not None:
+                        for exp_payload in export_collector.drain_new():
+                            yield json.dumps({"event": "csv_export", "data": exp_payload}, ensure_ascii=False)
 
                     if should_abort_status is not None:
                         if should_abort_status == ExecutionStatus.TIMEOUT:

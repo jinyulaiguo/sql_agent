@@ -6,10 +6,13 @@
 from sqlalchemy import text
 from agent.budget import get_current_trace_id
 from agent.cancellation import get_current_cancellation_handle
+from agent.tracing import get_current_trace_session_id
 from db.engine import engine
+from db.export_store import save_export_csv
 from security.context import (
     ActiveResultMeta,
     get_current_dataset_registry,
+    get_current_export_collector,
     get_current_user_context,
     record_active_result,
 )
@@ -41,13 +44,19 @@ def _log_sql_audit(
     )
 
 
-def execute_query(sql_query: str, max_rows: int = 20, chart_max_rows: int = 200) -> str:
+def execute_query(
+    sql_query: str,
+    max_rows: int = 20,
+    chart_max_rows: int = 200,
+    export_max_rows: int = 10000,
+) -> str:
     """
-    安全执行 SQL 查询并返回脱敏后的 Markdown 格式结果（双通道）。
+    安全执行 SQL 查询并返回脱敏后的 Markdown 格式结果（三通道）。
 
     流程：权限策略 + sqlglot AST 校验 → 自动 LIMIT 注入 → 超时保护执行 → 字段脱敏 →
     通道 A（写入 DatasetRegistry 结构化数据，上限 chart_max_rows）+
-    通道 B（返回前 max_rows 行 Markdown 预览给 LLM）+ 审计日志
+    通道 B（返回前 max_rows 行 Markdown 预览给 LLM）+
+    通道 C（> max_rows 时自动落盘脱敏 CSV，上限 export_max_rows，并记录导出元数据）+ 审计日志
     """
     policy = get_current_policy()
 
@@ -59,7 +68,16 @@ def execute_query(sql_query: str, max_rows: int = 20, chart_max_rows: int = 200)
         return f"错误: {e}"
 
     registry = get_current_dataset_registry()
-    fetch_cap = max(max_rows, chart_max_rows) if registry is not None else max_rows
+    export_collector = get_current_export_collector()
+    session_id = get_current_trace_session_id()
+    can_export = bool(export_collector is not None and session_id)
+
+    if can_export:
+        fetch_cap = max(max_rows, chart_max_rows, export_max_rows)
+    elif registry is not None:
+        fetch_cap = max(max_rows, chart_max_rows)
+    else:
+        fetch_cap = max_rows
     safe_sql = ensure_select_limit(sql_query, default_limit=max(fetch_cap, 50))
 
     # 2. 执行查询（带 MySQL 语句级超时保护 + CONNECTION_ID 取消登记）
@@ -107,27 +125,43 @@ def execute_query(sql_query: str, max_rows: int = 20, chart_max_rows: int = 200)
 
             dataset_note = ""
             if registry is not None:
-                records = masked_df_all.where(pd.notnull(masked_df_all), None).to_dict(
+                df_chart = masked_df_all.head(chart_max_rows)
+                records = df_chart.where(pd.notnull(df_chart), None).to_dict(
                     orient="records"
                 )
                 ds = registry.register(
                     source="sql",
                     sql=safe_sql,
-                    columns=[str(c) for c in masked_df_all.columns],
+                    columns=[str(c) for c in df_chart.columns],
                     masked_columns=list(masked_cols or []),
                     rows=records,
-                    row_count=len(masked_df_all),
-                    is_truncated=is_truncated,
+                    row_count=len(df_chart),
+                    is_truncated=is_truncated or len(masked_df_all) > chart_max_rows,
                 )
                 extra_hint = (
-                    f"（当前仅展示前 {max_rows} 行预览，完整数据已保存至 {ds['dataset_id']}）"
+                    f"（当前仅展示前 {max_rows} 行预览，绘图数据已保存至 {ds['dataset_id']}）"
                     if len(masked_df_all) > max_rows
                     else ""
                 )
                 dataset_note = (
-                    f"\n\n[dataset_id={ds['dataset_id']}, rows={len(masked_df_all)}, "
+                    f"\n\n[dataset_id={ds['dataset_id']}, rows={len(df_chart)}, "
                     f"columns={ds['columns']}]{extra_hint}"
                 )
+
+            if can_export and len(masked_df_all) > max_rows and export_collector is not None and session_id:
+                try:
+                    export_meta = save_export_csv(
+                        session_id=session_id,
+                        df=masked_df_all,
+                        is_capped=is_truncated,
+                    )
+                    export_collector.add(export_meta)
+                    dataset_note += (
+                        f"\n[csv_export file_id={export_meta['file_id']}, "
+                        f"total_rows={export_meta['row_count']}，已生成完整脱敏 CSV 供前端查看与下载]"
+                    )
+                except Exception as exp_err:
+                    logger.warning(f"生成导出 CSV 失败 [{session_id}]: {exp_err}")
 
             record_active_result(
                 ActiveResultMeta(
