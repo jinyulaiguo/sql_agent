@@ -143,6 +143,29 @@ class QueryExecutionLoop:
                 "4) 若多查询中某个辅助查询失败，请基于主查询数据集正常调用 emit_chart_tool 出图，并在文字中如实说明缺失部分。\n"
                 "  </output_mode>"
             )
+        elif intent.output_level == "report":
+            selected_summaries = (
+                (intent.action_payload or {}).get("selected_charts_summary")
+                if isinstance(intent.action_payload, dict)
+                else None
+            )
+            if selected_summaries:
+                summary_json = json.dumps(selected_summaries, ensure_ascii=False)
+                context_parts.append(
+                    "  <output_mode level=\"report\">\n"
+                    f"    <selected_history_charts>{summary_json}</selected_history_charts>\n"
+                    "    执行规则：1) 严格基于上述用户勾选的历史图表真实数据进行整合分析，输出结构化 Markdown 报告（含核心结论、分维度拆解与建议）；"
+                    "2) 仅当报告串联确实缺少关键维度数据时才按需补充调用 execute_sql_tool，不要重复查询已有的图表数据；"
+                    "3) 严禁编造或篡改任何数值。\n"
+                    "  </output_mode>"
+                )
+            else:
+                context_parts.append(
+                    "  <output_mode level=\"report\">\n"
+                    "    执行规则：当前会话暂无历史图表，请先使用 execute_sql_tool 查询必要的多维数据（必要时配合 run_python_analysis_tool 与 emit_chart_tool），"
+                    "最终输出结构化 Markdown 深度分析报告（含核心结论、分维度拆解与建议）。\n"
+                    "  </output_mode>"
+                )
         context_parts.append(
             "  <execution_rules>"
             "1) 若当前授权表确实缺乏支撑目标指标的字段或查询无结果，请直接如实告知能力缺口或无匹配数据，严禁编造数值、口算或替换为无关指标。"

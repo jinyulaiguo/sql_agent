@@ -68,9 +68,12 @@ def get_user_session_detail(db: Session, session_id: str, user_id: int) -> dict 
                     "role": m["role"],
                     "content": m.get("content", ""),
                     "created_at": m.get("ts"),
+                    **({"charts": m["charts"]} if m.get("charts") else {}),
+                    **({"csv_exports": m["csv_exports"]} if m.get("csv_exports") else {}),
+                    **({"next_actions": m["next_actions"]} if m.get("next_actions") else {}),
                 }
                 for m in disk_msgs
-                if m.get("content")
+                if m.get("content") or m.get("charts") or m.get("csv_exports")
             ],
         }
 

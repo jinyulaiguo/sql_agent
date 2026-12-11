@@ -201,6 +201,9 @@ async def chat_endpoint(
         ):
             termination_status = "completed"
             pending_assistant_text = ""
+            pending_charts: list[dict] = []
+            pending_exports: list[dict] = []
+            pending_next_actions: list[dict] = []
             messages = None
             try:
                 yield f'data: {{"event": "session", "data": "{session_id}"}}\n\n'
@@ -249,6 +252,12 @@ async def chat_endpoint(
                             event_name = chunk_data.get("event")
                             if event_name == "content":
                                 pending_assistant_text += str(chunk_data.get("data") or "")
+                            elif event_name == "chart" and isinstance(chunk_data.get("data"), dict):
+                                pending_charts.append(chunk_data["data"])
+                            elif event_name == "csv_export" and isinstance(chunk_data.get("data"), dict):
+                                pending_exports.append(chunk_data["data"])
+                            elif event_name == "next_actions" and isinstance(chunk_data.get("data"), list):
+                                pending_next_actions = chunk_data["data"]
                             elif event_name == "discard_turn_content":
                                 pending_assistant_text = ""
                             elif event_name == "error":
@@ -258,6 +267,16 @@ async def chat_endpoint(
                                 if isinstance(msg_payload, dict):
                                     if msg_payload.get("role") == "assistant":
                                         pending_assistant_text = ""
+                                        if not msg_payload.get("tool_calls"):
+                                            if pending_charts:
+                                                msg_payload["charts"] = list(pending_charts)
+                                                pending_charts.clear()
+                                            if pending_exports:
+                                                msg_payload["csv_exports"] = list(pending_exports)
+                                                pending_exports.clear()
+                                            if pending_next_actions:
+                                                msg_payload["next_actions"] = list(pending_next_actions)
+                                                pending_next_actions.clear()
                                     await message_log_store.aappend_message(session_id, msg_payload)
                                 continue
                             elif event_name == "final_messages":

@@ -1,7 +1,9 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, defineAsyncComponent, ref } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
+
+const ChartBlock = defineAsyncComponent(() => import('./ChartBlock.vue'))
 
 const props = defineProps({
   role: {
@@ -16,8 +18,70 @@ const props = defineProps({
   createdAt: {
     type: String,
     default: ''
+  },
+  charts: {
+    type: Array,
+    default: () => []
+  },
+  csvExports: {
+    type: Array,
+    default: () => []
+  },
+  nextActions: {
+    type: Array,
+    default: () => []
+  },
+  intentConfirm: {
+    type: Object,
+    default: null
+  },
+  reportPick: {
+    type: Object,
+    default: null
+  },
+  isLatestAgent: {
+    type: Boolean,
+    default: false
   }
 })
+
+const emit = defineEmits([
+  'select-action',
+  'confirm-intent',
+  'confirm-report',
+  'preview-csv',
+  'download-csv'
+])
+
+const selectedChartIds = ref([])
+const reportConfirmed = ref(false)
+const intentConfirmed = ref(false)
+
+const toggleReportChart = (chartId) => {
+  if (reportConfirmed.value) return
+  const idx = selectedChartIds.value.indexOf(chartId)
+  if (idx >= 0) {
+    selectedChartIds.value.splice(idx, 1)
+  } else {
+    selectedChartIds.value.push(chartId)
+  }
+}
+
+const submitReportPick = () => {
+  if (reportConfirmed.value) return
+  const ids =
+    selectedChartIds.value.length > 0
+      ? [...selectedChartIds.value]
+      : (props.reportPick?.charts || []).map((c) => c.chart_id)
+  reportConfirmed.value = true
+  emit('confirm-report', ids)
+}
+
+const chooseIntentOption = (opt) => {
+  if (intentConfirmed.value) return
+  intentConfirmed.value = true
+  emit('confirm-intent', opt)
+}
 
 const formattedTime = computed(() => {
   if (!props.createdAt) return ''
@@ -138,15 +202,100 @@ const getThoughtLabel = (type) => {
       <div v-if="role === 'error'" class="error-banner">{{ content }}</div>
 
       <template v-else>
+        <div v-if="charts && charts.length > 0" class="charts-wrap">
+          <ChartBlock v-for="c in charts" :key="c.chart_id" :chart="c" />
+        </div>
+
         <div
           v-if="parsedMessage.mainHtml"
           class="markdown-body"
           v-html="parsedMessage.mainHtml"
         ></div>
-        <div v-else class="typing" aria-label="正在生成回复">
+        <div v-else-if="!charts || charts.length === 0" class="typing" aria-label="正在生成回复">
           <span></span>
           <span></span>
           <span></span>
+        </div>
+
+        <div v-if="csvExports && csvExports.length > 0" class="export-bar">
+          <div v-for="exp in csvExports" :key="exp.file_id" class="export-item">
+            <span class="export-meta">
+              完整明细共 {{ exp.row_count }} 条（页面默认展示前 20 条）
+            </span>
+            <div class="export-btns">
+              <button type="button" class="chip-btn" @click="emit('preview-csv', exp)">
+                在线查看更多
+              </button>
+              <button type="button" class="chip-btn primary" @click="emit('download-csv', exp)">
+                下载 CSV
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="intentConfirm && intentConfirm.options?.length" class="card-panel">
+          <div class="card-panel-title">请确认分析口径：</div>
+          <div class="card-options">
+            <button
+              v-for="opt in intentConfirm.options"
+              :key="opt"
+              type="button"
+              class="chip-btn"
+              :disabled="intentConfirmed"
+              @click="chooseIntentOption(opt)"
+            >
+              {{ opt }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="reportPick && reportPick.charts?.length" class="card-panel">
+          <div class="card-panel-title">
+            选择要纳入报告的图表（未勾选则默认全部纳入）：
+          </div>
+          <div class="report-pick-list">
+            <label
+              v-for="ch in reportPick.charts"
+              :key="ch.chart_id"
+              class="report-pick-item"
+              :class="{ checked: selectedChartIds.includes(ch.chart_id) }"
+            >
+              <input
+                type="checkbox"
+                :disabled="reportConfirmed"
+                :checked="selectedChartIds.includes(ch.chart_id)"
+                @change="toggleReportChart(ch.chart_id)"
+              />
+              <span class="pick-title">{{ ch.title }}</span>
+              <span class="pick-meta">{{ ch.chart_type }} · {{ ch.data_points }} 项</span>
+            </label>
+          </div>
+          <div class="report-pick-footer">
+            <button
+              type="button"
+              class="chip-btn primary"
+              :disabled="reportConfirmed"
+              @click="submitReportPick"
+            >
+              {{ reportConfirmed ? '已提交生成' : '确认生成报告' }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="isLatestAgent && nextActions && nextActions.length > 0"
+          class="next-actions-bar"
+        >
+          <span class="next-label">下一步分析：</span>
+          <button
+            v-for="act in nextActions"
+            :key="act.id"
+            type="button"
+            class="chip-btn"
+            @click="emit('select-action', act)"
+          >
+            {{ act.label }}
+          </button>
         </div>
       </template>
 
@@ -182,6 +331,112 @@ const getThoughtLabel = (type) => {
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.export-bar,
+.card-panel,
+.next-actions-bar {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  background: #f9fafb;
+}
+
+.export-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.export-meta,
+.next-label {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.export-btns,
+.card-options,
+.next-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-panel-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+  color: #374151;
+}
+
+.report-pick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.report-pick-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.report-pick-item.checked {
+  border-color: #1a73e8;
+  background: #eff6ff;
+}
+
+.pick-title {
+  flex: 1;
+  font-weight: 500;
+}
+
+.pick-meta {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.report-pick-footer {
+  margin-top: 10px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.chip-btn {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid #d1d5db;
+  background: #fff;
+  color: #1f2937;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.chip-btn:hover:not(:disabled) {
+  border-color: #1a73e8;
+  color: #1a73e8;
+}
+
+.chip-btn.primary {
+  background: #1a73e8;
+  border-color: #1a73e8;
+  color: #fff;
+}
+
+.chip-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .msg-assistant {

@@ -30,7 +30,8 @@ from agent.context_builder import ContextBuilder
 from agent.contracts import ExecutionOutcome, IntentSpec, WorkflowNode
 from agent.execution_loop import QueryExecutionLoop
 from agent.llm_adapter import LLMAdapter
-from agent.tracing import SpanType, get_current_span_id, start_span
+from agent.tracing import SpanType, get_current_span_id, get_current_trace_session_id, start_span
+from db.message_log_store import message_log_store
 from exceptions import BudgetExceededError
 from agent.intent_router import (
     IntentDecision,
@@ -487,6 +488,93 @@ class TextToSQLAgent:
                     if l1 is not None:
                         ctx.terminal_decision = l1
                         ctx.node = WorkflowNode.TERMINAL_OUT
+                        continue
+
+                if output_level == "report":
+                    sid = get_current_trace_session_id()
+                    history_charts = (
+                        await message_log_store.aget_session_charts(sid) if sid else []
+                    )
+                    if action_type == "report_confirm":
+                        picked_ids = list(
+                            (action_payload or {}).get("chart_ids") or []
+                        )
+                        picked_set = set(str(cid) for cid in picked_ids)
+                        selected_summaries = []
+                        for ch in history_charts:
+                            cid = str(ch.get("chart_id") or "")
+                            if not picked_set or cid in picked_set:
+                                selected_summaries.append(
+                                    {
+                                        "chart_id": cid,
+                                        "title": ch.get("title"),
+                                        "chart_type": ch.get("chart_type"),
+                                        "x_field": ch.get("x_field"),
+                                        "y_fields": ch.get("y_fields"),
+                                        "row_count": len(ch.get("data") or []),
+                                        "sample_rows": (ch.get("data") or [])[:20],
+                                    }
+                                )
+                        merged_payload = dict(action_payload or {})
+                        merged_payload["selected_charts_summary"] = selected_summaries
+                        ctx.intent_spec = IntentSpec(
+                            original_question=ctx.user_query,
+                            rewritten_query=ctx.user_query or "整合已选图表生成完整分析报告",
+                            rag_query=ctx.user_query,
+                            task_mode="report",
+                            output_level="report",
+                            selected_chart_ids=picked_ids,
+                            action_type="report_confirm",
+                            action_payload=merged_payload,
+                            confirmed=True,
+                            confirmation_source="user_confirmed",
+                            reason_code="report_charts_confirmed",
+                        )
+                        ctx.node = WorkflowNode.EXECUTION_LOOP
+                        continue
+                    elif history_charts:
+                        summary_list = [
+                            {
+                                "chart_id": str(ch.get("chart_id") or ""),
+                                "title": str(ch.get("title") or "未命名图表"),
+                                "chart_type": str(ch.get("chart_type") or "bar"),
+                                "x_field": str(ch.get("x_field") or ""),
+                                "y_fields": list(ch.get("y_fields") or []),
+                                "data_points": len(ch.get("data") or []),
+                            }
+                            for ch in history_charts
+                        ]
+                        yield json.dumps(
+                            {
+                                "event": "report_pick",
+                                "data": {
+                                    "question": ctx.user_query,
+                                    "charts": summary_list,
+                                },
+                            },
+                            ensure_ascii=False,
+                        )
+                        reply = (
+                            f"已为你提取本会话历史生成的 **{len(summary_list)}** 张图表，"
+                            "请在下方勾选要纳入报告的内容并点击确认生成。"
+                        )
+                        yield json.dumps({"event": "content", "data": reply}, ensure_ascii=False)
+                        yield json.dumps(
+                            {
+                                "event": "message_append",
+                                "data": {"role": "assistant", "content": reply},
+                            },
+                            ensure_ascii=False,
+                        )
+                        final_msgs = list(ctx.history or []) + [
+                            {"role": "user", "content": ctx.user_query},
+                            {"role": "assistant", "content": reply},
+                        ]
+                        yield json.dumps(
+                            {"event": "final_messages", "data": final_msgs},
+                            ensure_ascii=False,
+                        )
+                        ctx.node = WorkflowNode.END
                         continue
 
                 ctx.node = WorkflowNode.PREWARM_AND_ROUTE

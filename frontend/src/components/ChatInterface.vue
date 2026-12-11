@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import ChatMessage from './ChatMessage.vue'
+import CsvPreviewModal from './CsvPreviewModal.vue'
 
 const OUTPUT_LEVELS = [
   { id: 'text', label: '文字', desc: '简洁结论与数据表格', icon: '#od-icon-level-text-16' },
@@ -23,6 +24,8 @@ const abortController = ref(null)
 const chatContainer = ref(null)
 const composerInput = ref(null)
 const sessionId = ref(null)
+const csvPreviewVisible = ref(false)
+const csvPreviewTarget = ref(null)
 
 const savedLevel = localStorage.getItem('outputLevel')
 const outputLevel = ref(
@@ -122,11 +125,23 @@ const loadSession = async (sid) => {
           if (lastAgentMsg) {
             lastAgentMsg.content += content
             if (m.created_at) lastAgentMsg.createdAt = m.created_at
+            if (Array.isArray(m.charts) && m.charts.length) {
+              lastAgentMsg.charts.push(...m.charts)
+            }
+            if (Array.isArray(m.csv_exports) && m.csv_exports.length) {
+              lastAgentMsg.csvExports.push(...m.csv_exports)
+            }
+            if (Array.isArray(m.next_actions) && m.next_actions.length) {
+              lastAgentMsg.nextActions = m.next_actions
+            }
           } else {
             lastAgentMsg = {
               role: 'agent',
               content,
-              createdAt: m.created_at || ''
+              createdAt: m.created_at || '',
+              charts: Array.isArray(m.charts) ? [...m.charts] : [],
+              csvExports: Array.isArray(m.csv_exports) ? [...m.csv_exports] : [],
+              nextActions: Array.isArray(m.next_actions) ? [...m.next_actions] : []
             }
             mergedMessages.push(lastAgentMsg)
           }
@@ -185,7 +200,7 @@ const resumeGeneration = async () => {
   await streamChatRequest('继续执行', true)
 }
 
-const streamChatRequest = async (content, isResume = false) => {
+const streamChatRequest = async (content, isResume = false, options = {}) => {
   messages.value.push({
     role: 'user',
     content,
@@ -198,14 +213,25 @@ const streamChatRequest = async (content, isResume = false) => {
   abortController.value = controller
   scrollToBottom()
 
-  const agentMessage = { role: 'agent', content: '', createdAt: '' }
+  const agentMessage = {
+    role: 'agent',
+    content: '',
+    createdAt: '',
+    charts: [],
+    csvExports: [],
+    nextActions: [],
+    intentConfirm: null,
+    reportPick: null
+  }
   messages.value.push(agentMessage)
 
   try {
     const requestBody = {
       message: content,
       resume: isResume,
-      output_level: outputLevel.value
+      output_level: options.overrideOutputLevel || outputLevel.value,
+      action_type: options.actionType || 'default',
+      action_payload: options.actionPayload || null
     }
     if (sessionId.value) {
       requestBody.session_id = sessionId.value
@@ -251,6 +277,21 @@ const streamChatRequest = async (content, isResume = false) => {
               sessionId.value = dataObj.data
             } else if (dataObj.event === 'content') {
               messages.value[lastIdx].content += dataObj.data
+              scrollToBottom()
+            } else if (dataObj.event === 'chart' && dataObj.data) {
+              messages.value[lastIdx].charts.push(dataObj.data)
+              scrollToBottom()
+            } else if (dataObj.event === 'csv_export' && dataObj.data) {
+              messages.value[lastIdx].csvExports.push(dataObj.data)
+              scrollToBottom()
+            } else if (dataObj.event === 'next_actions' && Array.isArray(dataObj.data)) {
+              messages.value[lastIdx].nextActions = dataObj.data
+              scrollToBottom()
+            } else if (dataObj.event === 'intent_confirm' && dataObj.data) {
+              messages.value[lastIdx].intentConfirm = dataObj.data
+              scrollToBottom()
+            } else if (dataObj.event === 'report_pick' && dataObj.data) {
+              messages.value[lastIdx].reportPick = dataObj.data
               scrollToBottom()
             } else if (dataObj.event === 'discard_turn_content') {
               messages.value[lastIdx].content = committedContent
@@ -315,6 +356,62 @@ const streamChatRequest = async (content, isResume = false) => {
     emit('message-sent')
   }
 }
+
+const handleSelectAction = async (act) => {
+  if (isLoading.value || !act) return
+  if (act.output_level && ['text', 'chart', 'report'].includes(act.output_level)) {
+    setOutputLevel(act.output_level)
+  }
+  await streamChatRequest(act.prompt || act.label, false, {
+    overrideOutputLevel: act.output_level || outputLevel.value,
+    actionType: act.action_type || 'default',
+    actionPayload: act.action_payload || null
+  })
+}
+
+const handleConfirmIntent = async (optionText) => {
+  if (isLoading.value || !optionText) return
+  await streamChatRequest(optionText, false)
+}
+
+const handleConfirmReport = async (chartIds) => {
+  if (isLoading.value) return
+  setOutputLevel('report')
+  await streamChatRequest('请基于我勾选的图表整合生成完整分析报告', false, {
+    overrideOutputLevel: 'report',
+    actionType: 'report_confirm',
+    actionPayload: { chart_ids: chartIds || [] }
+  })
+}
+
+const handlePreviewCsv = (exp) => {
+  csvPreviewTarget.value = exp
+  csvPreviewVisible.value = true
+}
+
+const handleDownloadCsv = async (exp) => {
+  if (!sessionId.value || !exp?.file_id) return
+  try {
+    const resp = await fetch(
+      `http://localhost:8000/api/v1/sessions/${sessionId.value}/exports/${exp.file_id}/download`,
+      {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+      }
+    )
+    if (!resp.ok) throw new Error(`下载失败 (${resp.status})`)
+    const blob = await resp.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `query_export_${exp.file_id}.csv`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+  } catch (err) {
+    console.error('CSV download failed:', err)
+  }
+}
 </script>
 
 <template>
@@ -327,6 +424,24 @@ const streamChatRequest = async (content, isResume = false) => {
           :role="msg.role"
           :content="msg.content"
           :created-at="msg.createdAt || ''"
+          :charts="msg.charts || []"
+          :csv-exports="msg.csvExports || []"
+          :next-actions="msg.nextActions || []"
+          :intent-confirm="msg.intentConfirm || null"
+          :report-pick="msg.reportPick || null"
+          :is-latest-agent="index === messages.length - 1 && msg.role === 'agent' && !isLoading"
+          @select-action="handleSelectAction"
+          @confirm-intent="handleConfirmIntent"
+          @confirm-report="handleConfirmReport"
+          @preview-csv="handlePreviewCsv"
+          @download-csv="handleDownloadCsv"
+        />
+
+        <CsvPreviewModal
+          :visible="csvPreviewVisible"
+          :session-id="sessionId || ''"
+          :export-meta="csvPreviewTarget"
+          @close="csvPreviewVisible = false"
         />
 
         <div v-if="canResume && !isLoading" class="resume-bar">

@@ -56,7 +56,34 @@ class MessageLogStore:
             record["tool_call_id"] = msg["tool_call_id"]
         if msg.get("name"):
             record["name"] = msg["name"]
+        if msg.get("charts"):
+            record["charts"] = msg["charts"]
+        if msg.get("csv_exports"):
+            record["csv_exports"] = msg["csv_exports"]
+        if msg.get("next_actions"):
+            record["next_actions"] = msg["next_actions"]
         return record
+
+    def get_session_charts(self, session_id: str) -> list[dict]:
+        """提取指定会话历史中已生成的所有图表资产（按 chart_id 去重保持顺序）。"""
+        msgs = self.read_messages(session_id, roles={"assistant"})
+        seen: set[str] = set()
+        charts: list[dict] = []
+        for m in msgs:
+            for c in m.get("charts") or []:
+                if not isinstance(c, dict):
+                    continue
+                cid = str(c.get("chart_id") or "")
+                if cid and cid in seen:
+                    continue
+                if cid:
+                    seen.add(cid)
+                charts.append(c)
+        return charts
+
+    async def aget_session_charts(self, session_id: str) -> list[dict]:
+        """异步提取指定会话历史图表资产。"""
+        return await anyio.to_thread.run_sync(self.get_session_charts, session_id)
 
     def append_messages(self, session_id: str, messages: Iterable[dict]) -> int:
         """同步追加多条消息到指定会话的 .jsonl 文件末尾（跳过 system 提示词）。"""
