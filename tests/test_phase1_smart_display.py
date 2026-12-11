@@ -1,7 +1,10 @@
 """Phase 1 智能展示与多数据集直出单元测试"""
 
 import asyncio
+from datetime import date, timedelta
+from decimal import Decimal
 import json
+from uuid import UUID
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -84,10 +87,13 @@ def test_loop1_chart_plan_selection_and_text_isolation():
 
 
 def test_executor_dual_channel_preserves_24_rows_for_chart_and_20_for_llm():
-    rows_24 = [(f"Country_{i}", float(100 + i)) for i in range(1, 25)]
+    rows_24 = [
+        (f"Country_{i}", Decimal(f"{100 + i}.50") if i == 1 else float(100 + i), date(2026, 1, min(i, 28)))
+        for i in range(1, 25)
+    ]
     mock_result = MagicMock()
     mock_result.fetchmany.return_value = rows_24
-    mock_result.keys.return_value = ["BillingCountry", "TotalSales"]
+    mock_result.keys.return_value = ["BillingCountry", "TotalSales", "OrderDate"]
 
     mock_result_2 = MagicMock()
     mock_result_2.fetchmany.return_value = [("Country_1", 5), ("Country_2", 8)]
@@ -142,6 +148,21 @@ def test_executor_dual_channel_preserves_24_rows_for_chart_and_20_for_llm():
         charts = collector.drain_new()
         assert len(charts) == 1
         assert len(charts[0]["data"]) == 24
+        # 验证 Decimal / date 已被归一化为 JSON 原生类型
+        assert json.dumps(charts[0], ensure_ascii=False)
+        assert isinstance(charts[0]["data"][0]["TotalSales"], float)
+
+        # 验证跨库特殊类型（UUID / timedelta / NaN / 嵌套容器）归一化
+        from db.executor import to_json_scalar
+
+        uid = UUID("12345678-1234-5678-1234-567812345678")
+        assert to_json_scalar(uid) == "12345678-1234-5678-1234-567812345678"
+        assert isinstance(to_json_scalar(timedelta(hours=2)), str)
+        assert to_json_scalar(float("nan")) is None
+        assert to_json_scalar({"id": uid, "amt": Decimal("12.5")}) == {
+            "id": "12345678-1234-5678-1234-567812345678",
+            "amt": 12.5,
+        }
 
 
 def test_emit_chart_tool_blocks_masked_dimension_and_invalid_fields():

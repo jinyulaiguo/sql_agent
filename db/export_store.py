@@ -95,7 +95,9 @@ def read_export_csv_page(
     start = (safe_page - 1) * safe_size
     end = start + safe_size
     page_df = df.iloc[start:end]
-    records = page_df.where(pd.notnull(page_df), None).to_dict(orient="records")
+    from db.executor import df_to_json_records
+
+    records = df_to_json_records(page_df)
 
     return {
         "file_id": file_id,

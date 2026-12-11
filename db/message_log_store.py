@@ -103,7 +103,7 @@ class MessageLogStore:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX)
                 try:
                     for row in rows:
-                        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
                     f.flush()
                 finally:
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)

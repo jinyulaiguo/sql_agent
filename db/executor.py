@@ -3,6 +3,10 @@
 负责执行经过安全校验的 SQL 查询，并将结果格式化为 Markdown 表格。
 """
 
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+import math
+from uuid import UUID
 from sqlalchemy import text
 from agent.budget import get_current_trace_id
 from agent.cancellation import get_current_cancellation_handle
@@ -22,6 +26,46 @@ from security.sql_validator import ensure_select_limit, validate_sql
 from exceptions import SQLValidationError, DatabaseExecutionError
 from loguru import logger
 import pandas as pd
+
+
+def to_json_scalar(val):
+    """将各类数据库（MySQL/PG/ClickHouse 等）与 Pandas/Numpy 原生类型归一化为标准 JSON 安全值。"""
+    if val is None:
+        return None
+    if isinstance(val, Decimal):
+        num = float(val)
+        return None if (math.isnan(num) or math.isinf(num)) else num
+    if isinstance(val, (datetime, date, pd.Timestamp)):
+        return val.isoformat()
+    if isinstance(val, (timedelta, pd.Timedelta)):
+        return str(val)
+    if isinstance(val, UUID):
+        return str(val)
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8", errors="replace")
+    if isinstance(val, dict):
+        return {str(k): to_json_scalar(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [to_json_scalar(v) for v in val]
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if hasattr(val, "item") and callable(val.item):
+        val = val.item()
+    if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+        return None
+    return val
+
+
+def df_to_json_records(df: pd.DataFrame) -> list[dict]:
+    """将 DataFrame 转为 100% 可 JSON 序列化的记录列表。"""
+    raw_records = df.to_dict(orient="records")
+    return [
+        {str(k): to_json_scalar(v) for k, v in row.items()}
+        for row in raw_records
+    ]
 
 
 def _log_sql_audit(
@@ -123,18 +167,17 @@ def execute_query(
             preview_df = masked_df_all.head(max_rows)
             md_output = preview_df.to_markdown(index=False)
 
+            df_chart = masked_df_all.head(chart_max_rows)
+            chart_records = df_to_json_records(df_chart)
+
             dataset_note = ""
             if registry is not None:
-                df_chart = masked_df_all.head(chart_max_rows)
-                records = df_chart.where(pd.notnull(df_chart), None).to_dict(
-                    orient="records"
-                )
                 ds = registry.register(
                     source="sql",
                     sql=safe_sql,
                     columns=[str(c) for c in df_chart.columns],
                     masked_columns=list(masked_cols or []),
-                    rows=records,
+                    rows=chart_records,
                     row_count=len(df_chart),
                     is_truncated=is_truncated or len(masked_df_all) > chart_max_rows,
                 )
@@ -169,6 +212,7 @@ def execute_query(
                     row_count=len(masked_df_all),
                     is_truncated=is_truncated,
                     preview_markdown=md_output[:4000],
+                    rows=tuple(chart_records),
                 )
             )
             _log_sql_audit(
