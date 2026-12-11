@@ -36,6 +36,7 @@ class IntentRoute(str, Enum):
     TERMINATE_A2_UNSUPPORTED = "TERMINATE_A2_UNSUPPORTED"
     TERMINATE_A3_HARD_CLARIFY = "TERMINATE_A3_HARD_CLARIFY"
     REPROCESS_B = "REPROCESS_B"
+    CHANGE_CHART = "CHANGE_CHART"
     QUERY_C1_CLEAR = "QUERY_C1_CLEAR"
     QUERY_C2_SOFT_AMBIGUOUS = "QUERY_C2_SOFT_AMBIGUOUS"
 
@@ -57,6 +58,7 @@ class IntentDecision(BaseModel):
     time_range: dict[str, Any] | None = None
     task_mode: Literal["single_query", "report"] = "single_query"
     chart_plan: ChartPlan | None = None
+    target_chart_type: ChartType | None = None
 
 
 def infer_chart_plan(
@@ -241,6 +243,8 @@ class IntentRouter:
             "- TERMINATE_A3_HARD_CLARIFY: 存在多个互斥核心业务口径且无法给出合理默认值时使用，提供 2~3 个 clarify_options。\n"
             "- REPROCESS_B: 仅当存在上轮结果且用户在对上轮结果做解释、归因、摘要或局部重排时使用；"
             "若需要重排/筛选/全量统计请置 needs_full_data=true，并列出 required_columns。\n"
+            "- CHANGE_CHART: 仅当存在上轮结果且用户在要求将现有数据或图表转换为特定图表形式（如“转为折线图”、“换成饼图”、“用柱状图展示”）时使用，"
+            "同时必须在 target_chart_type 填写目标类型（\"bar\"|\"line\"|\"pie\"|\"scatter\"）。\n"
             "- QUERY_C1_CLEAR: 明确需要查询数据库获取新数据的业务问题。\n"
             "- QUERY_C2_SOFT_AMBIGUOUS: 常见模糊词（如“最近”、“最好”、“热门”），直接放行并在 assumed_scope 给出合理默认口径（如“默认按近 30 天统计”、“默认按金额降序”）。\n\n"
             "重要改写要求：\n"
@@ -252,7 +256,7 @@ class IntentRouter:
             '"rag_query": "<去口语化的规范RAG检索词>", '
             '"assumed_scope": "<仅C2填写默认口径说明，否则空串>", '
             '"clarify_options": ["<仅A3填写选项>"], '
-            '"needs_full_data": false, "required_columns": [], "reason_code": "<简短英文原因>"}'
+            '"needs_full_data": false, "required_columns": [], "target_chart_type": null, "reason_code": "<简短英文原因>"}'
         )
 
         if output_level == "chart":
@@ -340,7 +344,7 @@ class IntentRouter:
                     model=self.model,
                     messages=messages,
                     temperature=0,
-                    max_tokens=350,
+                    max_tokens=800,
                     timeout=self.timeout_seconds,
                 )
                 raw_content = resp.choices[0].message.content if resp.choices else ""
@@ -453,7 +457,7 @@ class IntentRouter:
 class IntentResolutionResult(BaseModel):
     """Loop 1 输出给 Outer Workflow 的意图消解结果"""
 
-    action: Literal["TERMINAL", "REPROCESS", "NEED_CONFIRM", "CONFIRMED"]
+    action: Literal["TERMINAL", "REPROCESS", "CHANGE_CHART", "NEED_CONFIRM", "CONFIRMED"]
     decision: IntentDecision
     intent_spec: IntentSpec | None = None
     used_fallback: bool = False
@@ -604,16 +608,27 @@ class IntentResolutionLoop:
             )
 
         if decision.route == IntentRoute.REPROCESS_B:
-            admitted, _reason = self.router.check_branch_b_admission(decision, active_result)
-            if admitted and active_result is not None:
-                return IntentResolutionResult(
-                    action="REPROCESS",
-                    decision=decision,
-                    intent_spec=None,
-                    used_fallback=used_fallback,
-                )
-            # 分支 B 准入不通过，自动回退为新查询
-            decision.route = IntentRoute.QUERY_C1_CLEAR
+            if action_type in ("add_chart", "change_chart"):
+                decision.route = IntentRoute.QUERY_C1_CLEAR
+            else:
+                admitted, _reason = self.router.check_branch_b_admission(decision, active_result)
+                if admitted and active_result is not None:
+                    return IntentResolutionResult(
+                        action="REPROCESS",
+                        decision=decision,
+                        intent_spec=None,
+                        used_fallback=used_fallback,
+                    )
+                # 分支 B 准入不通过，自动回退为新查询
+                decision.route = IntentRoute.QUERY_C1_CLEAR
+
+        if decision.route == IntentRoute.CHANGE_CHART:
+            return IntentResolutionResult(
+                action="CHANGE_CHART",
+                decision=decision,
+                intent_spec=None,
+                used_fallback=used_fallback,
+            )
 
         effective_query = decision.rewritten_query or user_query
         rag_query = (decision.rag_query or "").strip()

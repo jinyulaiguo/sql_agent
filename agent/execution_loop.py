@@ -127,6 +127,11 @@ class QueryExecutionLoop:
                 f"  <assumed_scope rule=\"按此默认业务口径统计，并在最终回答中显式告知用户\">{intent.assumed_scope}</assumed_scope>"
             )
         if intent.output_level == "chart":
+            cached_ds = (
+                (intent.action_payload or {}).get("cached_dataset")
+                if isinstance(intent.action_payload, dict)
+                else None
+            )
             plan_desc = ""
             if intent.chart_plan is not None:
                 plan_desc = (
@@ -134,15 +139,26 @@ class QueryExecutionLoop:
                     + (f"，建议X轴={intent.chart_plan.suggested_x}" if intent.chart_plan.suggested_x else "")
                     + (f"，建议Y轴={intent.chart_plan.suggested_y}" if intent.chart_plan.suggested_y else "")
                 )
-            context_parts.append(
-                "  <output_mode level=\"chart\">\n"
-                f"    {plan_desc}\n"
-                "    执行规则：1) 先调用 execute_sql_tool 查出符合绘图要求的聚合数据（记录返回的 dataset_id）；"
-                "2) 必须调用 emit_chart_tool 绑定 dataset_id 与字段映射生成前端图表，严禁手写图表 JSON 或编造数据；"
-                "3) 最后输出简短文字分析结论（汇总数值融入文字，前端已自动渲染图表与明细）。"
-                "4) 若多查询中某个辅助查询失败，请基于主查询数据集正常调用 emit_chart_tool 出图，并在文字中如实说明缺失部分。\n"
-                "  </output_mode>"
-            )
+            if cached_ds:
+                context_parts.append(
+                    "  <output_mode level=\"chart\">\n"
+                    f"    {plan_desc}\n"
+                    f"    <reused_dataset id=\"df_1\" columns=\"{cached_ds.get('columns')}\" rows=\"{len(cached_ds.get('rows') or [])}\" />\n"
+                    "    执行规则：1) 上轮结果已自动加载为 df_1，**严禁重新调用 list_tables_tool / get_schema_tool / execute_sql_tool 查库**；"
+                    "2) 直接调用 emit_chart_tool 绑定 dataset_id='df_1' 与字段映射生成前端图表；"
+                    "3) 完成后输出简短文字说明即可。\n"
+                    "  </output_mode>"
+                )
+            else:
+                context_parts.append(
+                    "  <output_mode level=\"chart\">\n"
+                    f"    {plan_desc}\n"
+                    "    执行规则：1) 先调用 execute_sql_tool 查出符合绘图要求的聚合数据（记录返回的 dataset_id）；"
+                    "2) 必须调用 emit_chart_tool 绑定 dataset_id 与字段映射生成前端图表，严禁手写图表 JSON 或编造数据；"
+                    "3) 最后输出简短文字分析结论（汇总数值融入文字，前端已自动渲染图表与明细）。"
+                    "4) 若多查询中某个辅助查询失败，请基于主查询数据集正常调用 emit_chart_tool 出图，并在文字中如实说明缺失部分。\n"
+                    "  </output_mode>"
+                )
         elif intent.output_level == "report":
             selected_summaries = (
                 (intent.action_payload or {}).get("selected_charts_summary")
@@ -154,8 +170,8 @@ class QueryExecutionLoop:
                 context_parts.append(
                     "  <output_mode level=\"report\">\n"
                     f"    <selected_history_charts>{summary_json}</selected_history_charts>\n"
-                    "    执行规则：1) 严格基于上述用户勾选的历史图表真实数据进行整合分析，输出结构化 Markdown 报告（含核心结论、分维度拆解与建议）；"
-                    "2) 仅当报告串联确实缺少关键维度数据时才按需补充调用 execute_sql_tool，不要重复查询已有的图表数据；"
+                    "    执行规则：1) **严禁对已勾选图表的数据重新调用 execute_sql_tool、list_tables_tool 或 get_schema_tool**；"
+                    "2) 直接基于上述 <selected_history_charts> 中的真实数据整合撰写结构化 Markdown 分析报告（含总览、分维度拆解、结论与建议）；"
                     "3) 严禁编造或篡改任何数值。\n"
                     "  </output_mode>"
                 )
@@ -166,6 +182,10 @@ class QueryExecutionLoop:
                     "最终输出结构化 Markdown 深度分析报告（含核心结论、分维度拆解与建议）。\n"
                     "  </output_mode>"
                 )
+        elif intent.output_level == "text":
+            context_parts.append(
+                "  <output_mode level=\"text\">当前为纯文字展示模式，禁止调用 emit_chart_tool，也不要声称已生成可视化图表；请直接给出文字结论与必要明细表。</output_mode>"
+            )
         context_parts.append(
             "  <execution_rules>"
             "1) 若当前授权表确实缺乏支撑目标指标的字段或查询无结果，请直接如实告知能力缺口或无匹配数据，严禁编造数值、口算或替换为无关指标。"
@@ -426,7 +446,28 @@ class QueryExecutionLoop:
 
         collector = get_current_chart_collector()
         export_collector = get_current_export_collector()
+        ds_registry = get_current_dataset_registry()
         assert collector is not None
+
+        # 若为 add_chart 复用上轮缓存数据集，预注入为 df_1（免重查 SQL）
+        if (
+            ds_registry is not None
+            and not ds_registry.all()
+            and isinstance(intent.action_payload, dict)
+            and isinstance(intent.action_payload.get("cached_dataset"), dict)
+        ):
+            cached = intent.action_payload["cached_dataset"]
+            if cached.get("rows"):
+                ds_registry.register(
+                    source="sql",
+                    sql=str(cached.get("source_query") or ""),
+                    columns=list(cached.get("columns") or []),
+                    masked_columns=[],
+                    rows=list(cached.get("rows") or []),
+                    row_count=len(cached.get("rows") or []),
+                    is_truncated=False,
+                    dataset_id="df_1",
+                )
 
         for turn in range(start_turn, state.max_iterations):
             cancel_handle = get_current_cancellation_handle()
@@ -569,10 +610,10 @@ class QueryExecutionLoop:
                         yield json.dumps({"event": "message_append", "data": tool_msg}, ensure_ascii=False)
 
                     for chart_payload in collector.drain_new():
-                        yield json.dumps({"event": "chart", "data": chart_payload}, ensure_ascii=False)
+                        yield json.dumps({"event": "chart", "data": chart_payload}, ensure_ascii=False, default=str)
                     if export_collector is not None:
                         for exp_payload in export_collector.drain_new():
-                            yield json.dumps({"event": "csv_export", "data": exp_payload}, ensure_ascii=False)
+                            yield json.dumps({"event": "csv_export", "data": exp_payload}, ensure_ascii=False, default=str)
 
                     if should_abort_status is not None:
                         if should_abort_status == ExecutionStatus.TIMEOUT:

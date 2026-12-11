@@ -144,3 +144,115 @@ def test_report_mode_emits_report_pick_and_resumes_on_confirm(tmp_path):
         )
 
     asyncio.run(_run())
+
+
+def test_add_chart_reuses_active_result_without_l2_or_sql():
+    from security.context import ActiveResultMeta, bind_incoming_active_result
+
+    captured = {}
+
+    class _MockExecLoop:
+        async def stream_execute(self, intent, history=None, on_outcome=None):
+            captured["intent"] = intent
+            captured["prompt"] = QueryExecutionLoop.build_contract_prompt(intent)
+            yield json.dumps({"event": "content", "data": "已转为柱状图。"}, ensure_ascii=False)
+
+    agent = TextToSQLAgent.__new__(TextToSQLAgent)
+    agent.settings = SimpleNamespace(enable_intent_router=True, llm_model="mock")
+    agent.intent_router = SimpleNamespace(classify_l1=lambda q: None)
+    agent.intent_loop = None  # 若误入 L2 会直接报错
+    agent.execution_loop = _MockExecLoop()
+
+    active = ActiveResultMeta(
+        columns=("Genre", "TotalSales"),
+        row_count=2,
+        is_truncated=False,
+        source_query="查询各流派销量",
+        rows=(
+            {"Genre": "Rock", "TotalSales": 835},
+            {"Genre": "Latin", "TotalSales": 386},
+        ),
+    )
+
+    async def _run():
+        events = []
+        with bind_incoming_active_result(active):
+            async for raw in agent.stream_run(
+                "把刚才的结果转为图表展示",
+                output_level="chart",
+                action_type="add_chart",
+            ):
+                events.append(json.loads(raw))
+        assert "reused_dataset id=\"df_1\"" in captured["prompt"]
+        assert "严禁重新调用" in captured["prompt"]
+
+    asyncio.run(_run())
+
+
+def test_nl_change_chart_reuses_history_chart_or_active_result(tmp_path):
+    from agent.intent_router import IntentDecision, IntentRoute
+
+    store = MessageLogStore(base_dir=tmp_path)
+    sid = "sess_nl_change_chart"
+    store.append_messages(
+        sid,
+        [
+            {
+                "role": "assistant",
+                "content": "各流派销量柱状图。",
+                "charts": [
+                    {
+                        "chart_id": "ch_bar_1",
+                        "title": "各流派销量",
+                        "chart_type": "bar",
+                        "x_field": "Genre",
+                        "y_fields": ["TotalSales"],
+                        "data": [{"Genre": "Rock", "TotalSales": 835}],
+                    }
+                ],
+            }
+        ],
+    )
+
+    class _MockRouter:
+        def classify_l1(self, q):
+            return None
+
+        async def route(self, user_query, history=None, domain_summary=None, active_result=None, output_level="text"):
+            return (
+                IntentDecision(
+                    route=IntentRoute.CHANGE_CHART,
+                    target_chart_type="line",
+                    reason_code="nl_switch_to_line",
+                ),
+                False,
+            )
+
+    class _FailIfCalledExecLoop:
+        async def stream_execute(self, *args, **kwargs):
+            raise AssertionError("已有历史图表时不应进入 Loop 2")
+            yield ""
+
+    agent = TextToSQLAgent.__new__(TextToSQLAgent)
+    agent.settings = SimpleNamespace(enable_intent_router=True, llm_model="mock")
+    agent.intent_router = _MockRouter()
+    agent.intent_loop = None
+    agent.execution_loop = _FailIfCalledExecLoop()
+
+    async def _run():
+        events = []
+        with (
+            patch("agent.base_agent.message_log_store", store),
+            bind_trace_session_id(sid),
+        ):
+            async for raw in agent.stream_run("将数据转为折线图的形式"):
+                events.append(json.loads(raw))
+
+        chart_evs = [e for e in events if e.get("event") == "chart"]
+        action_evs = [e for e in events if e.get("event") == "next_actions"]
+        assert len(chart_evs) == 1
+        assert chart_evs[0]["data"]["chart_type"] == "line"
+        assert chart_evs[0]["data"]["data"] == [{"Genre": "Rock", "TotalSales": 835}]
+        assert len(action_evs) == 1
+
+    asyncio.run(_run())

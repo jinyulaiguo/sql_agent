@@ -12,6 +12,7 @@ from functools import lru_cache
 import inspect
 import json
 from typing import Any, AsyncGenerator, Optional
+import uuid
 
 import anyio
 from loguru import logger
@@ -27,7 +28,7 @@ from agent.budget import (
 from agent.cancellation import get_current_cancellation_handle
 from agent.checkpoint import get_incoming_checkpoint
 from agent.context_builder import ContextBuilder
-from agent.contracts import ExecutionOutcome, IntentSpec, WorkflowNode
+from agent.contracts import ChartPlan, ExecutionOutcome, IntentSpec, WorkflowNode
 from agent.execution_loop import QueryExecutionLoop
 from agent.llm_adapter import LLMAdapter
 from agent.tracing import SpanType, get_current_span_id, get_current_trace_session_id, start_span
@@ -577,6 +578,39 @@ class TextToSQLAgent:
                         ctx.node = WorkflowNode.END
                         continue
 
+                if (
+                    output_level == "chart"
+                    and action_type == "add_chart"
+                    and ctx.active_result is not None
+                    and ctx.active_result.rows
+                ):
+                    from agent.intent_router import infer_chart_plan
+
+                    cached_payload = dict(action_payload or {})
+                    cached_payload["cached_dataset"] = {
+                        "columns": list(ctx.active_result.columns),
+                        "rows": list(ctx.active_result.rows),
+                        "source_query": ctx.active_result.source_query,
+                    }
+                    ctx.intent_spec = IntentSpec(
+                        original_question=ctx.active_result.source_query or ctx.user_query,
+                        rewritten_query=ctx.active_result.source_query or ctx.user_query,
+                        rag_query="",
+                        output_level="chart",
+                        chart_plan=infer_chart_plan(
+                            ctx.active_result.source_query or ctx.user_query,
+                            action_type="add_chart",
+                            action_payload=action_payload,
+                        ),
+                        action_type="add_chart",
+                        action_payload=cached_payload,
+                        confirmed=True,
+                        confirmation_source="user_confirmed",
+                        reason_code="add_chart_reuse_active_result",
+                    )
+                    ctx.node = WorkflowNode.EXECUTION_LOOP
+                    continue
+
                 ctx.node = WorkflowNode.PREWARM_AND_ROUTE
                 continue
 
@@ -634,6 +668,8 @@ class TextToSQLAgent:
                     ctx.node = WorkflowNode.TERMINAL_OUT
                 elif res.action == "REPROCESS":
                     ctx.node = WorkflowNode.REPROCESS_OUT
+                elif res.action == "CHANGE_CHART":
+                    ctx.node = WorkflowNode.CHANGE_CHART_OUT
                 elif res.action == "NEED_CONFIRM" and res.intent_spec is not None:
                     if not res.intent_spec.schema_candidates:
                         rag_q = res.intent_spec.rag_query or ctx.user_query
@@ -729,6 +765,104 @@ class TextToSQLAgent:
                 ctx.node = WorkflowNode.END
                 continue
 
+            if ctx.node == WorkflowNode.CHANGE_CHART_OUT:
+                assert ctx.resolution is not None
+                from agent.intent_router import infer_chart_plan
+
+                target_type = (
+                    ctx.resolution.decision.target_chart_type
+                    or infer_chart_plan(ctx.user_query).chart_type
+                )
+                sid = get_current_trace_session_id()
+                history_charts = (
+                    await message_log_store.aget_session_charts(sid) if sid else []
+                )
+
+                if history_charts:
+                    last_chart = dict(history_charts[-1])
+                    new_chart = {
+                        **last_chart,
+                        "chart_id": uuid.uuid4().hex[:10],
+                        "chart_type": target_type,
+                    }
+                    yield json.dumps(
+                        {"event": "chart", "data": new_chart},
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                    label_map = {
+                        "line": "折线图",
+                        "bar": "柱状图",
+                        "pie": "饼图",
+                        "scatter": "散点图",
+                    }
+                    reply = (
+                        f"已为你将图表切换为**{label_map.get(target_type, target_type)}**展示"
+                        "（复用当前数据集，无需重新查库）。"
+                    )
+                    next_actions = QueryExecutionLoop._build_next_actions(
+                        IntentSpec(original_question=ctx.user_query, output_level="chart"),
+                        [new_chart],
+                    )
+                    yield json.dumps(
+                        {"event": "next_actions", "data": next_actions},
+                        ensure_ascii=False,
+                    )
+                    yield json.dumps({"event": "content", "data": reply}, ensure_ascii=False)
+                    yield json.dumps(
+                        {
+                            "event": "message_append",
+                            "data": {"role": "assistant", "content": reply},
+                        },
+                        ensure_ascii=False,
+                    )
+                    final_msgs = list(ctx.history or []) + [
+                        {"role": "user", "content": ctx.user_query},
+                        {"role": "assistant", "content": reply},
+                    ]
+                    yield json.dumps(
+                        {"event": "final_messages", "data": final_msgs},
+                        ensure_ascii=False,
+                    )
+                    ctx.node = WorkflowNode.END
+                    continue
+
+                if ctx.active_result is not None and ctx.active_result.rows:
+                    ctx.intent_spec = IntentSpec(
+                        original_question=ctx.active_result.source_query or ctx.user_query,
+                        rewritten_query=ctx.active_result.source_query or ctx.user_query,
+                        rag_query="",
+                        output_level="chart",
+                        chart_plan=ChartPlan(
+                            chart_type=target_type,
+                            reason=f"自然语言指定转为 {target_type} 展示",
+                        ),
+                        action_type="add_chart",
+                        action_payload={
+                            "cached_dataset": {
+                                "columns": list(ctx.active_result.columns),
+                                "rows": list(ctx.active_result.rows),
+                                "source_query": ctx.active_result.source_query,
+                            }
+                        },
+                        confirmed=True,
+                        confirmation_source="user_confirmed",
+                        reason_code="nl_change_chart_reuse_active_result",
+                    )
+                else:
+                    ctx.intent_spec = IntentSpec(
+                        original_question=ctx.user_query,
+                        rewritten_query=ctx.resolution.decision.rewritten_query or ctx.user_query,
+                        rag_query=ctx.resolution.decision.rag_query or ctx.user_query,
+                        output_level="chart",
+                        chart_plan=ChartPlan(chart_type=target_type),
+                        confirmed=True,
+                        confirmation_source="auto_clear",
+                        reason_code="nl_change_chart_fallback_query",
+                    )
+                ctx.node = WorkflowNode.EXECUTION_LOOP
+                continue
+
             if ctx.node == WorkflowNode.EXECUTION_LOOP:
                 assert ctx.intent_spec is not None
                 assumed_scope = ctx.intent_spec.assumed_scope
@@ -781,6 +915,7 @@ class TextToSQLAgent:
                             is_truncated=latest_meta.is_truncated,
                             preview_markdown=latest_meta.preview_markdown,
                             source_query=ctx.intent_spec.rewritten_query or ctx.user_query,
+                            rows=latest_meta.rows,
                         )
                     )
                 ctx.node = WorkflowNode.END

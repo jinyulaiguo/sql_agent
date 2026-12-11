@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     model_name: str = "deepseek-chat"
     enable_intent_router: bool = True
     intent_model: Optional[str] = None
-    intent_timeout_seconds: float = 5.0
+    intent_timeout_seconds: float = 12.0
     log_level: str = "INFO"
 
     # Logging & Observability Configuration

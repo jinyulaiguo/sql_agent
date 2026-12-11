@@ -67,7 +67,7 @@ def bind_user_context(ctx: UserContext | None) -> Iterator[UserContext | None]:
 
 @dataclass(frozen=True)
 class ActiveResultMeta:
-    """最近一次 SQL 查询结果的轻量元数据摘要（用于分支 B 准入与回退判断）"""
+    """最近一次 SQL 查询结果的轻量元数据摘要（用于分支 B 与图表转绘复用）"""
 
     columns: tuple[str, ...]
     row_count: int
@@ -75,6 +75,7 @@ class ActiveResultMeta:
     preview_markdown: str = ""
     source_query: str = ""
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    rows: tuple[dict[str, Any], ...] = ()
 
     def is_expired(self, ttl_seconds: int, now: datetime | None = None) -> bool:
         """判断缓存结果是否已超过历史结果有效时效（ttl<=0 永不过期）。"""
@@ -95,6 +96,7 @@ class ActiveResultMeta:
             "preview_markdown": self.preview_markdown,
             "source_query": self.source_query,
             "created_at": self.created_at,
+            "rows": list(self.rows),
         }
 
     @classmethod
@@ -104,6 +106,7 @@ class ActiveResultMeta:
         cols = tuple(str(c) for c in (data.get("columns") or []))
         if not cols:
             return None
+        raw_rows = data.get("rows") or []
         return cls(
             columns=cols,
             row_count=int(data.get("row_count", 0)),
@@ -111,6 +114,7 @@ class ActiveResultMeta:
             preview_markdown=str(data.get("preview_markdown", "")),
             source_query=str(data.get("source_query", "")),
             created_at=str(data.get("created_at") or ""),
+            rows=tuple(raw_rows) if isinstance(raw_rows, (list, tuple)) else (),
         )
 
 
