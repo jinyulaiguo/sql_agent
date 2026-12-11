@@ -195,6 +195,7 @@ async def chat_endpoint(
                     "user_id": current_user.id,
                     "role": user_ctx.role,
                     "user_query": request.message,
+                    "output_level": request.output_level,
                 },
             ) as root_span,
         ):
@@ -216,7 +217,21 @@ async def chat_endpoint(
                     logger.error(f"初始化会话元数据或追加用户消息失败 [{session_id}]: {e}")
 
                 try:
-                    async for chunk_str in get_agent().stream_run(effective_message, history=history):
+                    import inspect
+
+                    agent = get_agent()
+                    stream_kwargs = {"history": history}
+                    try:
+                        sig = inspect.signature(agent.stream_run)
+                        if "output_level" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            stream_kwargs["output_level"] = request.output_level
+                    except (TypeError, ValueError):
+                        pass
+
+                    async for chunk_str in agent.stream_run(effective_message, **stream_kwargs):
                         if cancel_handle.is_cancelled:
                             raise asyncio.CancelledError("请求已被用户取消")
                         try:

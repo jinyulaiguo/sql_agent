@@ -271,6 +271,7 @@ class TextToSQLAgent:
         user_query: str,
         history: Optional[list[dict]] = None,
         active_result: Optional[ActiveResultMeta] = None,
+        output_level: str = "text",
     ) -> AsyncGenerator[str, None]:
         """Outer Workflow 状态机流式主入口：控制 Loop 1、挂起确认与 Loop 2 调度。"""
         if get_current_budget_tracker() is None:
@@ -280,6 +281,7 @@ class TextToSQLAgent:
                     user_query=user_query,
                     history=history,
                     active_result=active_result,
+                    output_level=output_level,
                 ):
                     yield ev
             return
@@ -288,6 +290,7 @@ class TextToSQLAgent:
             user_query=user_query,
             history=history,
             active_result=active_result,
+            output_level=output_level,
         ):
             yield ev
 
@@ -296,12 +299,14 @@ class TextToSQLAgent:
         user_query: str,
         history: Optional[list[dict]] = None,
         active_result: Optional[ActiveResultMeta] = None,
+        output_level: str = "text",
     ) -> AsyncGenerator[str, None]:
         if get_current_span_id():
             async for ev in self._run_workflow_stream_inner(
                 user_query=user_query,
                 history=history,
                 active_result=active_result,
+                output_level=output_level,
             ):
                 yield ev
             return
@@ -309,12 +314,13 @@ class TextToSQLAgent:
         with start_span(
             SpanType.WORKFLOW,
             "agent_stream_run",
-            attributes={"user_query": user_query},
+            attributes={"user_query": user_query, "output_level": output_level},
         ):
             async for ev in self._run_workflow_stream_inner(
                 user_query=user_query,
                 history=history,
                 active_result=active_result,
+                output_level=output_level,
             ):
                 yield ev
 
@@ -323,6 +329,7 @@ class TextToSQLAgent:
         user_query: str,
         history: Optional[list[dict]] = None,
         active_result: Optional[ActiveResultMeta] = None,
+        output_level: str = "text",
     ) -> AsyncGenerator[str, None]:
         """Outer Workflow 内部执行体，统一捕获 BudgetExceededError。"""
         record_active_result(None)
