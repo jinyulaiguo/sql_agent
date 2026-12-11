@@ -24,7 +24,7 @@ const handleSubmit = async () => {
   errorMsg.value = ''
 
   const endpoint = isLogin.value ? '/api/v1/auth/login' : '/api/v1/auth/register'
-  
+
   try {
     const response = await fetch(`http://localhost:8000${endpoint}`, {
       method: 'POST',
@@ -62,17 +62,33 @@ const handleSubmit = async () => {
 <template>
   <div class="auth-container">
     <div class="auth-card">
-      <h2>{{ isLogin ? '用户登录' : '用户注册' }}</h2>
-      <p class="subtitle">登录以保存您的对话历史</p>
-      
-      <div class="form-group">
-        <label>用户名</label>
-        <input v-model="username" type="text" placeholder="输入用户名" @keyup.enter="handleSubmit" />
+      <div class="auth-brand">
+        <span class="brand-name">Text to SQL</span>
+        <span class="brand-tag">取数工作台</span>
       </div>
-      
+      <h2>{{ isLogin ? '欢迎登录' : '创建账号' }}</h2>
+      <p class="subtitle">登录以保存并恢复您的历史取数对话</p>
+
       <div class="form-group">
-        <label>密码</label>
-        <input v-model="password" type="password" placeholder="输入密码" @keyup.enter="handleSubmit" />
+        <label for="auth-username">用户名</label>
+        <input
+          id="auth-username"
+          v-model="username"
+          type="text"
+          placeholder="输入用户名"
+          @keyup.enter="handleSubmit"
+        />
+      </div>
+
+      <div class="form-group">
+        <label for="auth-password">密码</label>
+        <input
+          id="auth-password"
+          v-model="password"
+          type="password"
+          placeholder="输入密码"
+          @keyup.enter="handleSubmit"
+        />
       </div>
 
       <div v-if="errorMsg" class="error-msg">{{ errorMsg }}</div>
@@ -82,7 +98,7 @@ const handleSubmit = async () => {
       </button>
 
       <div class="toggle-mode">
-        {{ isLogin ? '没有账号?' : '已有账号?' }}
+        {{ isLogin ? '没有账号？' : '已有账号？' }}
         <a href="#" @click.prevent="toggleMode">{{ isLogin ? '立即注册' : '立即登录' }}</a>
       </div>
     </div>
@@ -94,99 +110,130 @@ const handleSubmit = async () => {
   display: flex;
   justify-content: center;
   align-items: center;
-  height: 100vh;
-  background: #f8f9fa;
+  min-height: 100dvh;
+  padding: 20px;
+  background: var(--app-side);
 }
 
 .auth-card {
-  background: white;
-  padding: 40px;
-  border-radius: 12px;
-  box-shadow: 0 10px 25px rgba(0,0,0,0.05);
+  background: var(--app-panel);
+  border: 1px solid var(--app-line);
+  padding: 36px 32px;
+  border-radius: var(--radius-md);
+  box-shadow: var(--app-shadow-menu);
   width: 100%;
   max-width: 400px;
 }
 
+.auth-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.brand-name {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--app-fg);
+}
+
+.brand-tag {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--app-elev);
+  color: var(--app-fg-muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
 h2 {
-  margin-top: 0;
-  margin-bottom: 8px;
+  margin: 0 0 6px;
   text-align: center;
-  color: #202124;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--app-fg);
 }
 
 .subtitle {
   text-align: center;
-  color: #5f6368;
-  font-size: 0.875rem;
-  margin-bottom: 30px;
+  color: var(--app-fg-muted);
+  font-size: 13px;
+  margin: 0 0 26px;
 }
 
 .form-group {
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 }
 
 label {
   display: block;
   margin-bottom: 6px;
-  font-size: 0.875rem;
+  font-size: 13px;
   font-weight: 500;
-  color: #3c4043;
+  color: var(--app-fg-soft);
 }
 
 input {
   width: 100%;
-  padding: 12px;
-  border: 1px solid #dadce0;
-  border-radius: 8px;
-  box-sizing: border-box;
-  font-size: 1rem;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--app-line);
+  border-radius: var(--radius-sm);
+  background: var(--app-panel);
+  color: var(--app-fg);
+  font-size: 14px;
+  transition: border-color var(--motion-fast) var(--ease-standard),
+              box-shadow var(--motion-fast) var(--ease-standard);
 }
 
 input:focus {
   outline: none;
-  border-color: #1a73e8;
-  box-shadow: 0 0 0 2px rgba(26,115,232,0.1);
+  border-color: var(--app-accent);
+  box-shadow: var(--focus-ring);
 }
 
 .error-msg {
-  color: #d93025;
-  font-size: 0.875rem;
-  margin-bottom: 15px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  padding: 8px 12px;
+  border-radius: var(--radius-row);
+  font-size: 13px;
+  margin-bottom: 16px;
   text-align: center;
 }
 
 .submit-btn {
   width: 100%;
-  padding: 12px;
-  background: #1a73e8;
-  color: white;
-  border: none;
-  border-radius: 8px;
-  font-size: 1rem;
+  height: 40px;
+  background: var(--app-accent);
+  color: var(--app-on-accent);
+  border-radius: var(--radius-sm);
+  font-size: 14px;
   font-weight: 500;
-  cursor: pointer;
-  transition: background 0.2s;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+              opacity var(--motion-fast) var(--ease-standard);
 }
 
-.submit-btn:hover {
-  background: #1765cc;
+.submit-btn:hover:not(:disabled) {
+  background: var(--app-accent-text);
 }
 
 .submit-btn:disabled {
-  background: #ccc;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
 .toggle-mode {
-  margin-top: 20px;
+  margin-top: 18px;
   text-align: center;
-  font-size: 0.875rem;
-  color: #5f6368;
+  font-size: 13px;
+  color: var(--app-fg-muted);
 }
 
 .toggle-mode a {
-  color: #1a73e8;
-  text-decoration: none;
+  color: var(--app-accent-text);
   font-weight: 500;
 }
 </style>

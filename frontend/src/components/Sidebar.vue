@@ -1,24 +1,40 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 
 const props = defineProps({
-  username: String,
-  isCollapsed: Boolean
+  username: { type: String, default: '' },
+  isCollapsed: { type: Boolean, default: false }
 })
-const emit = defineEmits(['select-session', 'new-chat', 'logout', 'toggle'])
+
+const emit = defineEmits([
+  'select-session',
+  'new-chat',
+  'open-panel',
+  'sessions-loaded',
+  'close-drawer'
+])
+
 const sessions = ref([])
 const isLoading = ref(false)
 const activeSessionId = ref(null)
+const showAllRecent = ref(false)
+
+const visibleSessions = computed(() => {
+  if (showAllRecent.value) return sessions.value
+  return sessions.value.slice(0, 6)
+})
 
 const fetchSessions = async () => {
   isLoading.value = true
   const token = localStorage.getItem('token')
   try {
     const response = await fetch('http://localhost:8000/api/v1/sessions', {
-      headers: { 'Authorization': `Bearer ${token}` }
+      headers: { Authorization: `Bearer ${token}` }
     })
     if (response.ok) {
-      sessions.value = await response.json()
+      const data = await response.json()
+      sessions.value = Array.isArray(data) ? data : []
+      emit('sessions-loaded', sessions.value)
     }
   } catch (err) {
     console.error('Failed to fetch sessions:', err)
@@ -30,281 +46,281 @@ const fetchSessions = async () => {
 const handleSelect = (session) => {
   activeSessionId.value = session.id
   emit('select-session', session)
+  emit('close-drawer')
 }
 
 const handleNewChat = () => {
   activeSessionId.value = null
   emit('new-chat')
+  emit('close-drawer')
 }
 
-const handleLogout = () => {
-  localStorage.removeItem('token')
-  localStorage.removeItem('username')
-  emit('logout')
+const openPanel = (panel) => {
+  emit('open-panel', panel)
+  emit('close-drawer')
 }
 
-const toggleSidebar = () => {
-  emit('toggle')
+const setActiveSession = (sid) => {
+  activeSessionId.value = sid
 }
 
-defineExpose({ fetchSessions })
+defineExpose({ fetchSessions, setActiveSession, sessions })
 
 onMounted(fetchSessions)
 </script>
 
 <template>
-  <div :class="['sidebar', { collapsed: isCollapsed }]">
-    <div class="sidebar-header">
-      <div class="header-top">
-        <h1 v-if="!isCollapsed" class="app-title">✨ Text-to-SQL</h1>
-        <button class="toggle-btn" @click="toggleSidebar" :title="isCollapsed ? '展开侧边栏' : '收起侧边栏'">
-          <svg v-if="isCollapsed" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="9 18 15 12 9 6"></polyline>
-          </svg>
-          <svg v-else xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="15 18 9 12 15 6"></polyline>
-          </svg>
+  <aside class="sidebar" id="sidebar" aria-label="数据工作台侧边栏">
+    <div class="sidebar-scroll">
+      <button type="button" class="new-query-btn" @click="handleNewChat" title="新建查询">
+        <svg class="od-icon" aria-hidden="true"><use href="#od-icon-compose-16" /></svg>
+        <span>新建查询</span>
+      </button>
+
+      <nav class="nav-list" aria-label="功能导航">
+        <button type="button" class="nav-item" @click="openPanel('history')" title="查询历史">
+          <svg class="od-icon" aria-hidden="true"><use href="#codex-icon-list-bullet-light-20" /></svg>
+          <span>查询历史</span>
         </button>
-      </div>
-      <button class="new-chat-btn" @click="handleNewChat" :title="isCollapsed ? '开启新对话' : ''">
-        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="12" y1="5" x2="12" y2="19"></line>
-          <line x1="5" y1="12" x2="19" y2="12"></line>
-        </svg>
-        <span v-if="!isCollapsed">开启新对话</span>
-      </button>
+        <button type="button" class="nav-item" @click="openPanel('common')" title="常用查询">
+          <svg class="od-icon" aria-hidden="true"><use href="#codex-icon-star-fill-light-16" /></svg>
+          <span>常用查询</span>
+        </button>
+        <button type="button" class="nav-item" @click="openPanel('settings')" title="偏好与账户">
+          <svg class="od-icon" aria-hidden="true"><use href="#codex-icon-gear-light-16" /></svg>
+          <span>设置与账户</span>
+        </button>
+      </nav>
+
+      <section class="sb-section" aria-labelledby="sb-recent-title">
+        <div class="sb-section-head">
+          <h2 class="sb-section-title" id="sb-recent-title">最近查询</h2>
+          <button
+            v-if="sessions.length > 6"
+            type="button"
+            class="sb-section-action"
+            @click="showAllRecent = !showAllRecent"
+            :aria-expanded="String(showAllRecent)"
+          >
+            {{ showAllRecent ? '收起' : '展开显示' }}
+          </button>
+        </div>
+
+        <div v-if="isLoading && sessions.length === 0" class="sb-empty">加载中...</div>
+        <div v-else-if="sessions.length === 0" class="sb-empty">暂无历史查询</div>
+        <ul v-else class="chat-list">
+          <li v-for="session in visibleSessions" :key="session.id">
+            <button
+              type="button"
+              :class="['chat-item', { 'is-active': activeSessionId === session.id }]"
+              @click="handleSelect(session)"
+              :title="session.title"
+            >
+              <span class="chat-name">{{ session.title }}</span>
+            </button>
+          </li>
+        </ul>
+      </section>
     </div>
 
-    <div class="session-list">
-      <div v-if="isLoading" class="loading">
-        <span v-if="!isCollapsed">加载中...</span>
-        <div v-else class="mini-loader"></div>
-      </div>
-      <div 
-        v-for="session in sessions" 
-        :key="session.id" 
-        :class="['session-item', { active: activeSessionId === session.id }]"
-        @click="handleSelect(session)"
-        :title="isCollapsed ? session.title : ''"
-      >
-        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
-        </svg>
-        <span v-if="!isCollapsed" class="session-title">{{ session.title }}</span>
-      </div>
-    </div>
-
-    <div class="sidebar-footer">
-      <div class="user-info">
-        <div class="avatar">{{ username?.charAt(0).toUpperCase() }}</div>
-        <span v-if="!isCollapsed">{{ username }}</span>
-      </div>
-      <button v-if="!isCollapsed" class="logout-btn" @click="handleLogout" title="退出登录">
-        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
-          <polyline points="16 17 21 12 16 7"></polyline>
-          <line x1="21" y1="12" x2="9" y2="12"></line>
-        </svg>
+    <div class="sidebar-foot">
+      <button type="button" class="conn-btn" @click="openPanel('settings')" title="账户与偏好设置">
+        <span class="conn-dot" aria-hidden="true"></span>
+        <span class="conn-meta">
+          <span class="conn-name">{{ username || '已登录用户' }}</span>
+          <span class="conn-sub">工作台在线 · 设置 / 退出</span>
+        </span>
       </button>
     </div>
-  </div>
+  </aside>
 </template>
 
 <style scoped>
 .sidebar {
-  width: 260px;
-  background: #f0f4f9;
-  height: 100vh;
-  display: flex;
-  flex-direction: column;
-  border-right: 1px solid #e0e0e0;
-  transition: width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-height: 0;
+  background: var(--app-side);
+  border-inline-end: 1px solid var(--app-line);
   overflow: hidden;
 }
 
-.sidebar.collapsed {
-  width: 72px;
-}
-
-.sidebar-header {
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.header-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 40px;
-}
-
-.app-title {
-  font-size: 1.1rem;
-  font-weight: 600;
-  margin: 0;
-  white-space: nowrap;
-  background: linear-gradient(90deg, #4285f4, #9b72cb, #d96570);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-
-.toggle-btn {
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  color: #5f6368;
-  padding: 8px;
-  border-radius: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: background 0.2s;
-}
-
-.sidebar.collapsed .header-top {
-  justify-content: center;
-}
-
-.new-chat-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px;
-  background: #ffffff;
-  border: 1px solid #dadce0;
-  border-radius: 12px;
-  color: #1a73e8;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all 0.2s;
-  overflow: hidden;
-  white-space: nowrap;
-  box-shadow: 0 1px 2px rgba(0,0,0,0.05);
-}
-
-.sidebar.collapsed .new-chat-btn {
-  padding: 12px;
-  justify-content: center;
-  width: 40px;
-  margin: 0 auto;
-}
-
-.new-chat-btn:hover {
-  background: #f1f3f4;
-}
-
-.session-list {
-  flex: 1;
+.sidebar-scroll {
   overflow-y: auto;
-  padding: 8px;
-}
-
-.loading {
-  text-align: center;
-  padding: 20px;
-  color: #5f6368;
-  font-size: 0.875rem;
-}
-
-.session-item {
+  overscroll-behavior: contain;
+  min-height: 0;
+  padding: var(--space-2) 6px var(--space-4);
   display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.new-query-btn {
+  display: inline-flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  cursor: pointer;
-  color: #3c4043;
-  margin-bottom: 4px;
-  transition: all 0.2s;
-  white-space: nowrap;
+  gap: 8px;
+  width: 100%;
+  height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius-row);
+  color: var(--app-fg);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: start;
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+.new-query-btn:hover {
+  background: var(--app-hover);
+}
+.new-query-btn .od-icon {
+  --od-icon-size: 16px;
 }
 
-.sidebar.collapsed .session-item {
-  justify-content: center;
-  padding: 10px 0;
-  width: 40px;
-  margin-left: auto;
-  margin-right: auto;
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
 }
 
-.session-item:hover {
-  background: #e1e3e1;
+.nav-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 35px;
+  padding: 6px 10px;
+  border-radius: var(--radius-row);
+  color: var(--app-fg-soft);
+  font-size: 14px;
+  text-align: start;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+              color var(--motion-fast) var(--ease-standard);
+}
+.nav-item:hover {
+  background: var(--app-hover);
+  color: var(--app-fg);
+}
+.nav-item .od-icon {
+  --od-icon-size: 17px;
+  color: var(--app-fg-tertiary);
 }
 
-.session-item.active {
-  background: #c2e7ff;
-  color: #001d35;
+.sb-section {
+  margin-top: var(--space-4);
 }
-
-.session-title {
-  flex: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 0.875rem;
-}
-
-.sidebar-footer {
-  padding: 16px;
-  border-top: 1px solid #e0e0e0;
+.sb-section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
+  padding: 2px 6px 4px 10px;
+  min-height: 26px;
+}
+.sb-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--app-fg-tertiary);
+}
+.sb-section-action {
+  font-size: 12px;
+  color: var(--app-fg-tertiary);
+  padding: 2px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+  transition: color var(--motion-fast) var(--ease-standard),
+              background-color var(--motion-fast) var(--ease-standard);
+}
+.sb-section-action:hover {
+  color: var(--app-fg-muted);
+  background: var(--app-hover);
 }
 
-.user-info {
+.sb-empty {
+  padding: 8px 10px;
+  font-size: 13px;
+  color: var(--app-fg-tertiary);
+}
+
+.chat-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.chat-item {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 0.875rem;
-  color: #3c4043;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: var(--radius-row);
+  color: var(--app-fg-soft);
+  font-size: 13.5px;
+  text-align: start;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+              color var(--motion-fast) var(--ease-standard);
+}
+.chat-item:hover {
+  background: var(--app-hover);
+  color: var(--app-fg);
+}
+.chat-item.is-active {
+  background: var(--app-active);
+  color: var(--app-fg);
+  font-weight: 500;
+}
+.chat-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.sidebar.collapsed .sidebar-footer {
-  justify-content: center;
+.sidebar-foot {
+  padding: 6px;
+  border-top: 1px solid var(--app-line);
 }
-
-.avatar {
-  width: 32px;
-  height: 32px;
-  background: #1a73e8;
-  color: white;
-  border-radius: 50%;
+.conn-btn {
   display: flex;
   align-items: center;
-  justify-content: center;
-  font-weight: bold;
-  flex-shrink: 0;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 8px;
+  border-radius: var(--radius-row);
+  text-align: start;
+  transition: background-color var(--motion-fast) var(--ease-standard);
 }
-
-.logout-btn {
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  color: #5f6368;
-  padding: 4px;
-  border-radius: 4px;
+.conn-btn:hover {
+  background: var(--app-hover);
 }
-
-.logout-btn:hover {
-  background: #dadce0;
-  color: #202124;
-}
-
-.mini-loader {
-  width: 14px;
-  height: 14px;
-  border: 2px solid #e0e0e0;
-  border-top-color: #1a73e8;
+.conn-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
   border-radius: 50%;
-  animation: spin 1s linear infinite;
-  margin: 0 auto;
+  background: var(--app-accent);
+  box-shadow: 0 0 0 3px var(--app-accent-soft);
 }
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
+.conn-meta {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.conn-name {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--app-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conn-sub {
+  font-size: 11.5px;
+  color: var(--app-fg-tertiary);
 }
 </style>

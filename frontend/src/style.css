@@ -1,20 +1,130 @@
+/* ═══════════════════════════════════════════════════════════════
+ * Text-to-SQL 设计令牌与全局基础样式
+ * ═══════════════════════════════════════════════════════════════ */
 :root {
-  --bg-color: #f0f4f9;
-  --user-bubble-bg: #e7e7e7;
-  --agent-bubble-bg: #ffffff;
-  --accent-color: #1a73e8;
-  --text-primary: #1f1f1f;
-  --text-secondary: #444746;
-  --font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  --bg:           #ffffff;
+  --surface:      #f5f5f5;
+  --surface-warm: #fafafa;
+  --fg:           #0d0d0d;
+  --fg-2:         #1a1a1a;
+  --muted:        #6e6e6e;
+  --meta:         #9b9b9b;
+  --border:       #e5e5e5;
+  --border-soft:  #ededed;
+  --accent:       #10a37f;
+  --accent-on:    #ffffff;
+  --accent-hover: #0a7a5e;
+  --success:      #10a37f;
+  --warn:         #f5a623;
+  --danger:       #ef4146;
+  --danger-soft:  rgba(239, 65, 70, 0.1);
+  --font-body:    "Söhne", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono:    "Söhne Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --text-xs:  12px;
+  --text-sm:  13px;
+  --text-base: 15px;
+  --text-lg:  18px;
+  --text-xl:  20px;
+
+  --space-1:  4px;
+  --space-2:  8px;
+  --space-3:  12px;
+  --space-4:  16px;
+  --space-5:  20px;
+  --space-6:  24px;
+
+  --radius-sm:   10px;
+  --radius-md:   14px;
+  --radius-pill: 9999px;
+  --radius-composer: 26px;
+  --radius-row: 8px;
+
+  --focus-ring: 0 0 0 3px rgba(16, 163, 127, 0.14);
+  --motion-fast: 150ms;
+  --motion-base: 220ms;
+  --ease-standard: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* 页面语义令牌 */
+  --app-bg:           var(--bg);
+  --app-panel:        var(--bg);
+  --app-side:         var(--surface-warm);
+  --app-elev:         var(--surface);
+  --app-fg:           var(--fg);
+  --app-fg-soft:      color-mix(in oklab, var(--fg) 82%, transparent);
+  --app-fg-muted:     var(--muted);
+  --app-fg-tertiary:  var(--meta);
+  --app-hover:        color-mix(in oklab, var(--fg) 5%, transparent);
+  --app-active:       color-mix(in oklab, var(--fg) 8%, transparent);
+  --app-line:         var(--border);
+  --app-line-soft:    var(--border-soft);
+  --app-accent:       var(--accent);
+  --app-accent-text:  var(--accent-hover);
+  --app-accent-soft:  #e8f5f0;
+  --app-on-accent:    #ffffff;
+  --app-shadow-composer:
+      0 0 0 1px rgba(0, 0, 0, 0.05),
+      0 2px 8px rgba(0, 0, 0, 0.04),
+      0 4px 48px 4px rgba(0, 0, 0, 0.03);
+  --app-shadow-menu:
+      0 0 0 1px rgba(0, 0, 0, 0.05),
+      0 4px 12px rgba(0, 0, 0, 0.08),
+      0 12px 40px rgba(0, 0, 0, 0.08);
+
+  --sidebar-w: 300px;
+  --sidebar-rail-w: 56px;
+  --topbar-h: 52px;
+  --composer-w: 768px;
+  --gutter: 24px;
+}
+
+:root[data-theme="dark"] {
+  --app-bg:           #212121;
+  --app-panel:        #2d2d2d;
+  --app-side:         #1a1a1a;
+  --app-elev:         #383838;
+  --app-fg:           #ececec;
+  --app-fg-soft:      color-mix(in oklab, #ececec 86%, transparent);
+  --app-fg-muted:     #b4b4b4;
+  --app-fg-tertiary:  #8f8f8f;
+  --app-hover:        rgba(255, 255, 255, 0.06);
+  --app-active:       rgba(255, 255, 255, 0.11);
+  --app-line:         #3d3d3d;
+  --app-line-soft:    #333333;
+  --app-accent:       #19c39c;
+  --app-accent-text:  #2dd4a7;
+  --app-accent-soft:  rgba(25, 195, 156, 0.14);
+  --app-on-accent:    #0d0d0d;
+  --danger:           #f87171;
+  --danger-soft:      rgba(248, 113, 113, 0.14);
+  --app-shadow-composer:
+      0 0 0 1px rgba(255, 255, 255, 0.08),
+      0 2px 8px rgba(0, 0, 0, 0.3),
+      0 4px 48px 4px rgba(0, 0, 0, 0.24);
+  --app-shadow-menu:
+      0 0 0 1px rgba(255, 255, 255, 0.08),
+      0 4px 12px rgba(0, 0, 0, 0.36),
+      0 12px 40px rgba(0, 0, 0, 0.4);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
 }
 
 body {
-  background-color: var(--bg-color);
-  color: var(--text-primary);
-  font-family: var(--font-family);
-  margin: 0;
-  padding: 0;
-  height: 100vh;
+  background: var(--app-bg);
+  color: var(--app-fg);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
 }
 
 #app {
@@ -22,14 +132,145 @@ body {
   height: 100%;
 }
 
-/* Scrollbar */
+button, input, textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+a {
+  color: var(--app-accent-text);
+  text-decoration: none;
+}
+
+code, pre {
+  font-family: var(--font-mono);
+}
+
+:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* SVG 图标尺寸约束 */
+.od-icon {
+  display: inline-block;
+  inline-size: var(--od-icon-size, 1em);
+  block-size: var(--od-icon-size, 1em);
+  flex: none;
+  fill: currentColor;
+}
+
+/* 通用图标按钮 */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: var(--radius-pill);
+  color: var(--app-fg-tertiary);
+  transition: background-color var(--motion-fast) var(--ease-standard),
+              color var(--motion-fast) var(--ease-standard);
+}
+.icon-btn:hover {
+  background: var(--app-hover);
+  color: var(--app-fg);
+}
+.icon-btn .od-icon {
+  --od-icon-size: 16px;
+}
+
+/* 通用按钮 */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  font-size: 14px;
+  font-weight: 500;
+  border: 1px solid transparent;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+              border-color var(--motion-fast) var(--ease-standard),
+              color var(--motion-fast) var(--ease-standard);
+}
+.btn-primary {
+  background: var(--app-accent);
+  color: var(--app-on-accent);
+}
+.btn-primary:hover {
+  opacity: 0.92;
+}
+.btn-secondary {
+  background: var(--app-panel);
+  color: var(--app-fg);
+  border-color: var(--app-line);
+}
+.btn-secondary:hover {
+  background: var(--app-hover);
+}
+.btn-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: color-mix(in oklab, var(--danger) 30%, transparent);
+}
+.btn-danger:hover {
+  background: color-mix(in oklab, var(--danger) 18%, transparent);
+}
+
+/* 滚动条 */
 ::-webkit-scrollbar {
   width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-thumb {
-  background: #ccc;
+  background: var(--app-line);
   border-radius: 4px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
+}
+
+/* Toast 提示 */
+.toast-region {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  z-index: 95;
+  pointer-events: none;
+}
+.toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: var(--radius-row);
+  background: var(--app-fg);
+  color: var(--app-bg);
+  font-size: 13px;
+  box-shadow: var(--app-shadow-menu);
+  animation: toast-in var(--motion-base) var(--ease-standard);
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (max-width: 767px) {
+  :root { --gutter: 16px; }
+}
+@media (max-width: 480px) {
+  :root { --gutter: 12px; }
 }
