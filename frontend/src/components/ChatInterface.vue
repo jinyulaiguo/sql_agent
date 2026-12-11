@@ -357,11 +357,73 @@ const streamChatRequest = async (content, isResume = false, options = {}) => {
   }
 }
 
+const buildSwitchedActions = (currentType) => {
+  const all = [
+    ['line', '切换为折线图'],
+    ['bar', '切换为柱状图'],
+    ['pie', '切换为饼图']
+  ]
+  const actions = all
+    .filter(([t]) => t !== currentType)
+    .slice(0, 2)
+    .map(([t, label]) => ({
+      id: `switch_${t}`,
+      label,
+      action_type: 'change_chart',
+      output_level: 'chart',
+      action_payload: { chart_type: t },
+      prompt: `把刚才的结果换用${label.replace('切换为', '')}展示`
+    }))
+  actions.push({
+    id: 'gen_report',
+    label: '生成完整报告',
+    action_type: 'default',
+    output_level: 'report',
+    action_payload: {},
+    prompt: '基于当前分析生成完整报告'
+  })
+  return actions
+}
+
 const handleSelectAction = async (act) => {
   if (isLoading.value || !act) return
   if (act.output_level && ['text', 'chart', 'report'].includes(act.output_level)) {
-    setOutputLevel(act.output_level)
+    selectOutputLevel(act.output_level)
   }
+
+  // 图形之间变换（柱状 ↔ 折线 ↔ 饼图）：0 次 LLM、0 次 SQL，前端 1ms 直接基于已有数据重绘并独立追加
+  if (act.action_type === 'change_chart' && act.action_payload?.chart_type) {
+    const targetType = act.action_payload.chart_type
+    const sourceMsg = [...messages.value].reverse().find(
+      (m) => m.role === 'agent' && Array.isArray(m.charts) && m.charts.length > 0
+    )
+    if (sourceMsg) {
+      const nowIso = new Date().toISOString()
+      const clonedCharts = sourceMsg.charts.map((c, idx) => ({
+        ...c,
+        chart_id: `${c.chart_id || 'ch'}_${targetType}_${Date.now()}_${idx}`,
+        chart_type: targetType
+      }))
+      messages.value.push({
+        role: 'user',
+        content: act.prompt || act.label,
+        createdAt: nowIso
+      })
+      messages.value.push({
+        role: 'agent',
+        content: `已将图表切换为 **${targetType}** 展示（直接复用当前数据集，无需重新查库）。`,
+        createdAt: nowIso,
+        charts: clonedCharts,
+        csvExports: [],
+        nextActions: buildSwitchedActions(targetType),
+        intentConfirm: null,
+        reportPick: null
+      })
+      scrollToBottom()
+      return
+    }
+  }
+
   await streamChatRequest(act.prompt || act.label, false, {
     overrideOutputLevel: act.output_level || outputLevel.value,
     actionType: act.action_type || 'default',
@@ -376,7 +438,7 @@ const handleConfirmIntent = async (optionText) => {
 
 const handleConfirmReport = async (chartIds) => {
   if (isLoading.value) return
-  setOutputLevel('report')
+  selectOutputLevel('report')
   await streamChatRequest('请基于我勾选的图表整合生成完整分析报告', false, {
     overrideOutputLevel: 'report',
     actionType: 'report_confirm',

@@ -195,5 +195,20 @@ export const echartsAdapter = {
   },
   destroy(instance) {
     if (instance) instance.dispose()
+  },
+  exportImage(instance, filename = 'chart') {
+    if (!instance) return
+    const dataUrl = instance.getDataURL({
+      type: 'png',
+      pixelRatio: 2,
+      backgroundColor: '#ffffff'
+    })
+    const safeName = String(filename || 'chart').replace(/[\\/:*?"<>|]+/g, '_')
+    const link = document.createElement('a')
+    link.href = dataUrl
+    link.download = `${safeName}.png`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
   }
 }

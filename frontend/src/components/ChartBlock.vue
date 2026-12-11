@@ -73,13 +73,28 @@ onBeforeUnmount(() => {
     chartInstance = null
   }
 })
+
+const handleDownloadImage = () => {
+  if (!chartInstance || renderError.value) return
+  adapter.exportImage?.(chartInstance, props.chart?.title || 'chart')
+}
 </script>
 
 <template>
   <div class="chart-card">
     <div class="chart-card-header">
       <span class="chart-title">{{ chart.title || '数据分析图表' }}</span>
-      <span class="chart-badge">{{ chart.chart_type }} · {{ (chart.data || []).length }} 项</span>
+      <div class="chart-header-actions">
+        <span class="chart-badge">{{ chart.chart_type }} · {{ (chart.data || []).length }} 项</span>
+        <button
+          v-if="isReady && !renderError"
+          type="button"
+          class="chart-download-btn"
+          @click="handleDownloadImage"
+        >
+          下载图片
+        </button>
+      </div>
     </div>
     <div class="chart-stage">
       <div v-if="!isReady" class="chart-skeleton">正在加载图表...</div>
@@ -117,6 +132,28 @@ onBeforeUnmount(() => {
   background: #f3f4f6;
   padding: 2px 8px;
   border-radius: 999px;
+}
+
+.chart-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chart-download-btn {
+  padding: 2px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  border: 1px solid #d1d5db;
+  background: #ffffff;
+  color: #374151;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.chart-download-btn:hover {
+  border-color: #1a73e8;
+  color: #1a73e8;
 }
 
 .chart-stage {
