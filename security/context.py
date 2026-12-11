@@ -191,6 +191,108 @@ def get_pending_intent_action() -> tuple[str, dict[str, Any] | None] | None:
     return _pending_intent_action_var.get()
 
 
+class DatasetRegistry:
+    """请求级结构化数据集容器（支持多 SQL 与沙箱结果共存，避免单值覆盖）。"""
+
+    def __init__(self) -> None:
+        self._datasets: dict[str, dict[str, Any]] = {}
+        self._sql_counter = 0
+        self._py_counter = 0
+
+    def register(
+        self,
+        *,
+        source: str = "sql",
+        sql: str = "",
+        columns: list[str],
+        masked_columns: list[str],
+        rows: list[dict[str, Any]],
+        row_count: int,
+        is_truncated: bool,
+        dataset_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not dataset_id:
+            if source == "python_sandbox":
+                self._py_counter += 1
+                dataset_id = f"py_{self._py_counter}"
+            else:
+                self._sql_counter += 1
+                dataset_id = f"df_{self._sql_counter}"
+
+        payload = {
+            "dataset_id": dataset_id,
+            "source": source,
+            "sql": sql,
+            "columns": list(columns),
+            "masked_columns": list(masked_columns),
+            "rows": list(rows),
+            "row_count": int(row_count),
+            "is_truncated": bool(is_truncated),
+        }
+        self._datasets[dataset_id] = payload
+        return payload
+
+    def get(self, dataset_id: str) -> dict[str, Any] | None:
+        return self._datasets.get(dataset_id)
+
+    def all(self) -> dict[str, dict[str, Any]]:
+        return dict(self._datasets)
+
+
+class ChartCollector:
+    """请求级图表资产收集器（用于工具产出后实时推 SSE 并持久化）。"""
+
+    def __init__(self) -> None:
+        self._charts: list[dict[str, Any]] = []
+        self._emitted_count: int = 0
+
+    def add(self, chart: dict[str, Any]) -> None:
+        self._charts.append(chart)
+
+    def drain_new(self) -> list[dict[str, Any]]:
+        if self._emitted_count >= len(self._charts):
+            return []
+        new_items = self._charts[self._emitted_count :]
+        self._emitted_count = len(self._charts)
+        return list(new_items)
+
+    def all(self) -> list[dict[str, Any]]:
+        return list(self._charts)
+
+
+_dataset_registry_var: ContextVar[DatasetRegistry | None] = ContextVar(
+    "current_dataset_registry", default=None
+)
+_chart_collector_var: ContextVar[ChartCollector | None] = ContextVar(
+    "current_chart_collector", default=None
+)
+
+
+@contextmanager
+def bind_execution_artifacts(
+    registry: DatasetRegistry | None = None,
+    collector: ChartCollector | None = None,
+) -> Iterator[tuple[DatasetRegistry, ChartCollector]]:
+    """在请求/Loop 2 作用域内绑定多数据集容器与图表收集器。"""
+    reg = registry if registry is not None else DatasetRegistry()
+    col = collector if collector is not None else ChartCollector()
+    t1 = _dataset_registry_var.set(reg)
+    t2 = _chart_collector_var.set(col)
+    try:
+        yield reg, col
+    finally:
+        _chart_collector_var.reset(t2)
+        _dataset_registry_var.reset(t1)
+
+
+def get_current_dataset_registry() -> DatasetRegistry | None:
+    return _dataset_registry_var.get()
+
+
+def get_current_chart_collector() -> ChartCollector | None:
+    return _chart_collector_var.get()
+
+
 def build_user_context_from_user(user: Any) -> UserContext:
     """从 ORM User 对象抽取纯内存不可变 UserContext，避免流式阶段触发 Detached 访问。"""
     attrs = getattr(user, "attributes", None)

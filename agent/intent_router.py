@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from enum import Enum
+import inspect
 import json
 from pathlib import Path
 import re
@@ -20,7 +21,7 @@ from loguru import logger
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
-from agent.contracts import IntentSpec
+from agent.contracts import ChartPlan, ChartType, IntentSpec
 from agent.llm_adapter import LLMAdapter
 from agent.tracing import SpanType, start_span
 from config.settings import get_settings
@@ -55,6 +56,31 @@ class IntentDecision(BaseModel):
     filters: list[dict[str, Any]] = Field(default_factory=list)
     time_range: dict[str, Any] | None = None
     task_mode: Literal["single_query", "report"] = "single_query"
+    chart_plan: ChartPlan | None = None
+
+
+def infer_chart_plan(
+    query: str,
+    action_type: str = "default",
+    action_payload: dict[str, Any] | None = None,
+) -> ChartPlan:
+    """当 L2 未显式返回或需用户指定换图时，基于问题特征给出确定性图表选型兜底。"""
+    if action_type == "change_chart" and isinstance(action_payload, dict):
+        requested_type = str(action_payload.get("chart_type") or "").strip().lower()
+        if requested_type in ("bar", "line", "pie", "scatter"):
+            return ChartPlan(
+                chart_type=requested_type,  # type: ignore[arg-type]
+                reason=f"用户主动切换图表类型为 {requested_type}",
+            )
+
+    text = (query or "").lower()
+    if any(k in text for k in ("趋势", "变化", "按月", "每月", "月度", "按天", "每日", "按周", "按年", "走势", "增长率", "环比", "同比")):
+        return ChartPlan(chart_type="line", reason="涉及时间序列或趋势变化，适合使用折线图")
+    if any(k in text for k in ("占比", "比例", "构成", "份额", "分布情况")):
+        return ChartPlan(chart_type="pie", reason="涉及各分类占比或构成，适合使用饼图")
+    if any(k in text for k in ("相关性", "散点", "关系分布")):
+        return ChartPlan(chart_type="scatter", reason="涉及两个连续数值指标的关系，适合使用散点图")
+    return ChartPlan(chart_type="bar", reason="涉及分类维度对比或排名，适合使用柱状图")
 
 
 _GREETING_RE = re.compile(
@@ -179,6 +205,7 @@ class IntentRouter:
         history: list[dict] | None,
         domain_summary: dict[str, list[str]],
         active_result: ActiveResultMeta | None,
+        output_level: str = "text",
     ) -> list[dict[str, str]]:
         recent_turns: list[str] = []
         if history:
@@ -228,6 +255,15 @@ class IntentRouter:
             '"needs_full_data": false, "required_columns": [], "reason_code": "<简短英文原因>"}'
         )
 
+        if output_level == "chart":
+            system_prompt += (
+                "\n\n【图表选型附加要求】\n"
+                "当前用户选择了“图表”展示形态。若路由为 QUERY_C1_CLEAR 或 QUERY_C2_SOFT_AMBIGUOUS，"
+                "请在 JSON 中额外输出 chart_plan 字段：\n"
+                '{"chart_type": "bar|line|pie|scatter", "reason": "<选型理由>", '
+                '"suggested_x": "<建议X轴维度>", "suggested_y": ["<建议Y轴指标>"], "suggested_series": "<可选分组列>"}'
+            )
+
         user_prompt = (
             f"【最近对话】\n{history_block}\n\n"
             f"【当前用户有权访问的业务域与表】\n{domain_block}\n\n"
@@ -247,6 +283,7 @@ class IntentRouter:
         history: list[dict] | None = None,
         domain_summary: dict[str, list[str]] | None = None,
         active_result: ActiveResultMeta | None = None,
+        output_level: str = "text",
     ) -> tuple[IntentDecision, bool]:
         """执行 L1 + L2 路由判定，返回 (IntentDecision, used_fallback)。"""
         with start_span(
@@ -294,6 +331,7 @@ class IntentRouter:
                 history=history,
                 domain_summary=domain_summary or {},
                 active_result=active_result,
+                output_level=output_level,
             )
 
             try:
@@ -482,6 +520,9 @@ class IntentResolutionLoop:
         active_result: ActiveResultMeta | None,
         pending_intent: IntentSpec | None = None,
         schema_candidates: list[str] | None = None,
+        output_level: str = "text",
+        action_type: str = "default",
+        action_payload: dict[str, Any] | None = None,
     ) -> IntentResolutionResult:
         """执行意图消解，产出 TERMINAL / REPROCESS / NEED_CONFIRM / CONFIRMED。"""
         scoped_metrics = self.load_scoped_metrics(domain_summary, allowed_tables)
@@ -533,12 +574,23 @@ class IntentResolutionLoop:
             )
 
         # 2. 常规 L1 + L2 意图路由与要素提取
-        decision, used_fallback = await self.router.route(
-            user_query=user_query,
-            history=history,
-            domain_summary=domain_summary,
-            active_result=active_result,
-        )
+        route_kwargs: dict[str, Any] = {
+            "user_query": user_query,
+            "history": history,
+            "domain_summary": domain_summary,
+            "active_result": active_result,
+        }
+        try:
+            route_sig = inspect.signature(self.router.route)
+            if "output_level" in route_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in route_sig.parameters.values()
+            ):
+                route_kwargs["output_level"] = output_level
+        except (TypeError, ValueError):
+            pass
+
+        decision, used_fallback = await self.router.route(**route_kwargs)
 
         if decision.route in (
             IntentRoute.TERMINATE_A1_CHAT_OOD,
@@ -570,12 +622,30 @@ class IntentResolutionLoop:
         )
         candidates = list(schema_candidates or [])
 
+        resolved_output_level: Literal["text", "chart", "report"] = (
+            output_level if output_level in ("text", "chart", "report") else "text"  # type: ignore[assignment]
+        )
+        resolved_chart_plan: ChartPlan | None = None
+        if resolved_output_level == "chart":
+            if action_type == "change_chart":
+                resolved_chart_plan = infer_chart_plan(
+                    effective_query, action_type=action_type, action_payload=action_payload
+                )
+            else:
+                resolved_chart_plan = decision.chart_plan or infer_chart_plan(
+                    effective_query, action_type=action_type, action_payload=action_payload
+                )
+
         if decision.route == IntentRoute.TERMINATE_A3_HARD_CLARIFY:
             pending_spec = IntentSpec(
                 original_question=user_query,
                 rewritten_query=effective_query,
                 rag_query=rag_query,
                 task_mode=decision.task_mode,
+                output_level=resolved_output_level,
+                chart_plan=resolved_chart_plan,
+                action_type=action_type,
+                action_payload=action_payload,
                 metrics=decision.metrics,
                 dimensions=decision.dimensions,
                 filters=decision.filters,
@@ -608,6 +678,10 @@ class IntentResolutionLoop:
             rewritten_query=effective_query,
             rag_query=rag_query,
             task_mode=decision.task_mode,
+            output_level=resolved_output_level,
+            chart_plan=resolved_chart_plan,
+            action_type=action_type,
+            action_payload=action_payload,
             metrics=decision.metrics,
             dimensions=decision.dimensions,
             filters=decision.filters,

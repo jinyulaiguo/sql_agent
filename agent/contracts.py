@@ -70,6 +70,54 @@ class ExecutionErrorType(str, Enum):
     UNKNOWN_ERROR = "UNKNOWN_ERROR"
 
 
+ChartType = Literal["bar", "line", "pie", "scatter"]
+
+
+class ChartPlan(BaseModel):
+    """Loop 1 产出的图表选型规划（仅在 chart 模式下生成）"""
+
+    chart_type: ChartType = "bar"
+    reason: str = ""
+    suggested_x: str = ""
+    suggested_y: list[str] = Field(default_factory=list)
+    suggested_series: str = ""
+
+
+class DatasetArtifact(BaseModel):
+    """Loop 2 执行产生的结构化数据集资产（支持多 SQL 与沙箱结果共存）"""
+
+    dataset_id: str
+    source: Literal["sql", "python_sandbox"] = "sql"
+    sql: str = ""
+    columns: list[str] = Field(default_factory=list)
+    masked_columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = 0
+    is_truncated: bool = False
+
+
+class ChartArtifact(BaseModel):
+    """直出前端的图表资产（数据直接来源于 DatasetArtifact，不经过 LLM 转述）"""
+
+    chart_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:10])
+    title: str
+    chart_type: ChartType
+    dataset_id: str
+    x_field: str
+    y_fields: list[str] = Field(default_factory=list)
+    series_field: str | None = None
+    data: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class CsvExportMeta(BaseModel):
+    """超 20 行结果的 CSV 导出元数据（Phase 2 落盘与鉴权下载使用）"""
+
+    file_id: str
+    row_count: int = 0
+    columns: list[str] = Field(default_factory=list)
+    is_capped: bool = False
+
+
 class IntentSpec(BaseModel):
     """Loop 1 与 Loop 2 之间的结构化意图契约（冻结业务口径）"""
 
@@ -77,6 +125,11 @@ class IntentSpec(BaseModel):
     rewritten_query: str = ""
     rag_query: str = ""
     task_mode: Literal["single_query", "report"] = "single_query"
+    output_level: Literal["text", "chart", "report"] = "text"
+    chart_plan: ChartPlan | None = None
+    selected_chart_ids: list[str] = Field(default_factory=list)
+    action_type: str = "default"
+    action_payload: dict[str, Any] | None = None
     metrics: list[str] = Field(default_factory=list)
     dimensions: list[str] = Field(default_factory=list)
     filters: list[dict[str, Any]] = Field(default_factory=list)

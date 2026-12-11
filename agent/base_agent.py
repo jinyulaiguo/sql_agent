@@ -9,8 +9,9 @@
 import asyncio
 from dataclasses import dataclass, field
 from functools import lru_cache
+import inspect
 import json
-from typing import AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Optional
 
 import anyio
 from loguru import logger
@@ -41,6 +42,7 @@ from agent.intent_router import (
 from agent.runtime import AgentRuntime
 from agent.tool_registry import ToolRegistry
 from agent.tools import (
+    emit_chart_tool,
     execute_sql_tool,
     get_schema_tool,
     list_tables_tool,
@@ -96,6 +98,33 @@ class ReadHistoryToolResultArgs(BaseModel):
     )
 
 
+class EmitChartArgs(BaseModel):
+    dataset_id: str = Field(
+        ...,
+        description="Dataset ID returned by execute_sql_tool (e.g. 'df_1').",
+    )
+    chart_type: str = Field(
+        ...,
+        description="Chart type: 'bar', 'line', 'pie', or 'scatter'.",
+    )
+    title: str = Field(
+        ...,
+        description="Concise Chinese title for the chart.",
+    )
+    x_field: str = Field(
+        ...,
+        description="Column name in the dataset for X-axis or category dimension.",
+    )
+    y_fields: list[str] = Field(
+        ...,
+        description="One or more numeric column names in the dataset for Y-axis.",
+    )
+    series_field: Optional[str] = Field(
+        default=None,
+        description="Optional column name for multi-series grouping.",
+    )
+
+
 def build_default_tool_registry() -> ToolRegistry:
     """构建 Text-to-SQL 默认工具注册表。"""
     registry = ToolRegistry()
@@ -126,6 +155,15 @@ def build_default_tool_registry() -> ToolRegistry:
         description="Read full historical tool output from session logs by tool_call_id when status=ok and not expired.",
         args_schema=ReadHistoryToolResultArgs,
         func=read_history_tool_result_tool,
+    )
+    registry.register(
+        name="emit_chart_tool",
+        description=(
+            "Bind an already-fetched dataset_id to a visualization chart for frontend rendering. "
+            "Use this ONLY after execute_sql_tool succeeds in chart mode."
+        ),
+        args_schema=EmitChartArgs,
+        func=emit_chart_tool,
     )
     return registry
 
@@ -272,6 +310,8 @@ class TextToSQLAgent:
         history: Optional[list[dict]] = None,
         active_result: Optional[ActiveResultMeta] = None,
         output_level: str = "text",
+        action_type: str = "default",
+        action_payload: Optional[dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """Outer Workflow 状态机流式主入口：控制 Loop 1、挂起确认与 Loop 2 调度。"""
         if get_current_budget_tracker() is None:
@@ -282,6 +322,8 @@ class TextToSQLAgent:
                     history=history,
                     active_result=active_result,
                     output_level=output_level,
+                    action_type=action_type,
+                    action_payload=action_payload,
                 ):
                     yield ev
             return
@@ -291,6 +333,8 @@ class TextToSQLAgent:
             history=history,
             active_result=active_result,
             output_level=output_level,
+            action_type=action_type,
+            action_payload=action_payload,
         ):
             yield ev
 
@@ -300,6 +344,8 @@ class TextToSQLAgent:
         history: Optional[list[dict]] = None,
         active_result: Optional[ActiveResultMeta] = None,
         output_level: str = "text",
+        action_type: str = "default",
+        action_payload: Optional[dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         if get_current_span_id():
             async for ev in self._run_workflow_stream_inner(
@@ -307,6 +353,8 @@ class TextToSQLAgent:
                 history=history,
                 active_result=active_result,
                 output_level=output_level,
+                action_type=action_type,
+                action_payload=action_payload,
             ):
                 yield ev
             return
@@ -321,6 +369,8 @@ class TextToSQLAgent:
                 history=history,
                 active_result=active_result,
                 output_level=output_level,
+                action_type=action_type,
+                action_payload=action_payload,
             ):
                 yield ev
 
@@ -330,6 +380,8 @@ class TextToSQLAgent:
         history: Optional[list[dict]] = None,
         active_result: Optional[ActiveResultMeta] = None,
         output_level: str = "text",
+        action_type: str = "default",
+        action_payload: Optional[dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """Outer Workflow 内部执行体，统一捕获 BudgetExceededError。"""
         record_active_result(None)
@@ -388,10 +440,21 @@ class TextToSQLAgent:
                     continue
 
                 if not self.settings.enable_intent_router:
+                    from agent.intent_router import infer_chart_plan
+
+                    norm_level = output_level if output_level in ("text", "chart", "report") else "text"
                     ctx.intent_spec = IntentSpec(
                         original_question=ctx.user_query,
                         rewritten_query=ctx.user_query,
                         rag_query=ctx.user_query,
+                        output_level=norm_level,  # type: ignore[arg-type]
+                        chart_plan=(
+                            infer_chart_plan(ctx.user_query, action_type, action_payload)
+                            if norm_level == "chart"
+                            else None
+                        ),
+                        action_type=action_type,
+                        action_payload=action_payload,
                         confirmed=True,
                         confirmation_source="auto_clear",
                     )
@@ -411,28 +474,33 @@ class TextToSQLAgent:
             if ctx.node == WorkflowNode.PREWARM_AND_ROUTE:
                 yield json.dumps({"event": "thought", "data": "正在理解问题..."}, ensure_ascii=False)
                 should_prewarm = not ctx.history and ctx.pending_intent is None
+                resolve_kwargs: dict[str, Any] = {
+                    "user_query": ctx.user_query,
+                    "history": ctx.history,
+                    "domain_summary": ctx.domain_summary,
+                    "allowed_tables": ctx.allowed_tables,
+                    "active_result": ctx.active_result,
+                    "pending_intent": ctx.pending_intent,
+                }
+                try:
+                    resolve_sig = inspect.signature(intent_loop.resolve)
+                    if "output_level" in resolve_sig.parameters:
+                        resolve_kwargs["output_level"] = output_level
+                    if "action_type" in resolve_sig.parameters:
+                        resolve_kwargs["action_type"] = action_type
+                    if "action_payload" in resolve_sig.parameters:
+                        resolve_kwargs["action_payload"] = action_payload
+                except (TypeError, ValueError):
+                    pass
+
                 try:
                     if should_prewarm:
                         ctx.resolution, ctx.prewarm_tables = await asyncio.gather(
-                            intent_loop.resolve(
-                                user_query=ctx.user_query,
-                                history=ctx.history,
-                                domain_summary=ctx.domain_summary,
-                                allowed_tables=ctx.allowed_tables,
-                                active_result=ctx.active_result,
-                                pending_intent=ctx.pending_intent,
-                            ),
+                            intent_loop.resolve(**resolve_kwargs),
                             self._retrieve_schemas_safe(ctx.user_query, ctx.allowed_tables),
                         )
                     else:
-                        ctx.resolution = await intent_loop.resolve(
-                            user_query=ctx.user_query,
-                            history=ctx.history,
-                            domain_summary=ctx.domain_summary,
-                            allowed_tables=ctx.allowed_tables,
-                            active_result=ctx.active_result,
-                            pending_intent=ctx.pending_intent,
-                        )
+                        ctx.resolution = await intent_loop.resolve(**resolve_kwargs)
                 except BudgetExceededError as e:
                     logger.warning(f"Loop 1 意图路由触及预算上限 [{e.dimension}]: {e}")
                     yield json.dumps(

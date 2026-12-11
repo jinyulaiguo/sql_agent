@@ -228,6 +228,16 @@ async def chat_endpoint(
                             for p in sig.parameters.values()
                         ):
                             stream_kwargs["output_level"] = request.output_level
+                        if "action_type" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            stream_kwargs["action_type"] = request.action_type
+                        if "action_payload" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            stream_kwargs["action_payload"] = request.action_payload
                     except (TypeError, ValueError):
                         pass
 

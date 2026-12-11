@@ -4,7 +4,8 @@
 每个工具函数是底层模块（db、rag、security）的薄封装。
 """
 
-from typing import List
+from typing import List, Optional
+from agent.contracts import ChartArtifact
 from agent.tracing import get_current_trace_session_id
 from config.settings import get_settings
 from db.message_log_store import message_log_store
@@ -12,6 +13,7 @@ from db.schema_extractor import get_schema_extractor
 from db.executor import execute_query
 from rag.retriever import get_retriever
 from schemas.schemas import TableSchema
+from security.context import get_current_chart_collector, get_current_dataset_registry
 from security.permissions import get_current_policy
 from security.sql_validator import PROTECTED_TABLES
 from loguru import logger
@@ -175,3 +177,80 @@ def read_history_tool_result_tool(tool_call_id: str, offset: int = 0) -> str:
         else ""
     )
     return f"{header}\n{content}{footer}"
+
+
+def emit_chart_tool(
+    dataset_id: str,
+    chart_type: str,
+    title: str,
+    x_field: str,
+    y_fields: List[str],
+    series_field: Optional[str] = None,
+) -> str:
+    """
+    【可视化图表绑定工具】将已查出的数据集（dataset_id）绑定为前端可视化图表。
+    你只需要决策图表类型和字段映射，真实数据由系统直接从安全数据集容器提取推送给前端，严禁手工拼写数据。
+
+    Args:
+        dataset_id: 数据集标识（如 'df_1'），来自 execute_sql_tool 返回的 [dataset_id=...]
+        chart_type: 图表类型，仅支持 'bar' | 'line' | 'pie' | 'scatter'
+        title: 图表标题
+        x_field: X 轴或分类维度列名
+        y_fields: Y 轴数值指标列名列表（至少 1 个）
+        series_field: 可选，多系列分组列名
+    """
+    registry = get_current_dataset_registry()
+    if registry is None:
+        return "错误: 当前执行上下文未启用数据集容器，无法生成图表。"
+
+    ds = registry.get((dataset_id or "").strip())
+    if ds is None:
+        available = list(registry.all().keys())
+        return f"错误: 未找到数据集 '{dataset_id}'。当前可用数据集: {available}"
+
+    norm_type = (chart_type or "").strip().lower()
+    if norm_type not in ("bar", "line", "pie", "scatter"):
+        return f"错误: 不支持的图表类型 '{chart_type}'，仅支持 bar / line / pie / scatter。"
+
+    cols = set(ds.get("columns") or [])
+    masked_cols = {c.lower() for c in (ds.get("masked_columns") or [])}
+
+    if x_field not in cols:
+        return f"错误: X 轴字段 '{x_field}' 不在数据集 {dataset_id} 的列 {sorted(cols)} 中。"
+    if x_field.lower() in masked_cols:
+        return f"错误: 字段 '{x_field}' 属于敏感脱敏字段，禁止作为图表分组维度。"
+
+    if not y_fields:
+        return "错误: y_fields 不能为空，至少指定 1 个数值指标列。"
+    missing_y = [y for y in y_fields if y not in cols]
+    if missing_y:
+        return f"错误: Y 轴字段 {missing_y} 不在数据集 {dataset_id} 的列 {sorted(cols)} 中。"
+
+    if series_field:
+        if series_field not in cols:
+            return f"错误: 分组字段 '{series_field}' 不在数据集 {dataset_id} 的列 {sorted(cols)} 中。"
+        if series_field.lower() in masked_cols:
+            return f"错误: 字段 '{series_field}' 属于敏感脱敏字段，禁止作为图表分组维度。"
+
+    rows = ds.get("rows") or []
+    if not rows:
+        return f"错误: 数据集 {dataset_id} 为空，无法绘制图表。"
+
+    artifact = ChartArtifact(
+        title=title.strip() or "数据分析图表",
+        chart_type=norm_type,  # type: ignore[arg-type]
+        dataset_id=ds["dataset_id"],
+        x_field=x_field,
+        y_fields=list(y_fields),
+        series_field=series_field or None,
+        data=rows,
+    )
+    collector = get_current_chart_collector()
+    if collector is not None:
+        collector.add(artifact.model_dump())
+
+    return (
+        f"图表已生成并推送前端: chart_id={artifact.chart_id}, type={artifact.chart_type}, "
+        f"title={artifact.title!r}, x={artifact.x_field}, y={artifact.y_fields}, "
+        f"data_points={len(rows)}。"
+    )

@@ -8,6 +8,7 @@ SCHEMA_RETRIEVE -> QUERY_PLAN -> SQL_GENERATE -> SQL_VALIDATE -> SQL_EXECUTE -> 
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 import json
 import re
 from typing import AsyncGenerator, Callable
@@ -38,7 +39,12 @@ from agent.contracts import (
 from agent.runtime import AgentRuntime
 from agent.state import AgentState
 from exceptions import BudgetExceededError
-from security.context import get_recorded_active_result
+from security.context import (
+    bind_execution_artifacts,
+    get_current_chart_collector,
+    get_current_dataset_registry,
+    get_recorded_active_result,
+)
 
 _ERR_TABLE_NOT_FOUND_RE = re.compile(
     r"(1146|doesn't exist|no such table|table\s+['`\w.]+\s+not found|未知表|表不存在)",
@@ -118,6 +124,23 @@ class QueryExecutionLoop:
         if intent.assumed_scope:
             context_parts.append(
                 f"  <assumed_scope rule=\"按此默认业务口径统计，并在最终回答中显式告知用户\">{intent.assumed_scope}</assumed_scope>"
+            )
+        if intent.output_level == "chart":
+            plan_desc = ""
+            if intent.chart_plan is not None:
+                plan_desc = (
+                    f"推荐图表类型={intent.chart_plan.chart_type}，原因={intent.chart_plan.reason}"
+                    + (f"，建议X轴={intent.chart_plan.suggested_x}" if intent.chart_plan.suggested_x else "")
+                    + (f"，建议Y轴={intent.chart_plan.suggested_y}" if intent.chart_plan.suggested_y else "")
+                )
+            context_parts.append(
+                "  <output_mode level=\"chart\">\n"
+                f"    {plan_desc}\n"
+                "    执行规则：1) 先调用 execute_sql_tool 查出符合绘图要求的聚合数据（记录返回的 dataset_id）；"
+                "2) 必须调用 emit_chart_tool 绑定 dataset_id 与字段映射生成前端图表，严禁手写图表 JSON 或编造数据；"
+                "3) 最后输出简短文字分析结论（汇总数值融入文字，前端已自动渲染图表与明细）。"
+                "4) 若多查询中某个辅助查询失败，请基于主查询数据集正常调用 emit_chart_tool 出图，并在文字中如实说明缺失部分。\n"
+                "  </output_mode>"
             )
         context_parts.append(
             "  <execution_rules>若当前授权表确实缺乏支撑目标指标的字段或查询无结果，请直接如实告知能力缺口或无匹配数据，严禁编造数值、口算或替换为无关指标。</execution_rules>"
@@ -244,6 +267,50 @@ class QueryExecutionLoop:
         )
 
     @staticmethod
+    def _build_next_actions(intent: IntentSpec, charts: list[dict]) -> list[dict]:
+        """根据当前输出形态与已生成图表，产出 STEP 07 建议交互动作。"""
+        actions: list[dict] = []
+        if charts:
+            current_type = str(charts[-1].get("chart_type") or "bar")
+            alt_types = [("line", "切换为折线图"), ("bar", "切换为柱状图"), ("pie", "切换为饼图")]
+            for c_type, label in alt_types:
+                if c_type != current_type:
+                    actions.append(
+                        {
+                            "id": f"switch_{c_type}",
+                            "label": label,
+                            "action_type": "change_chart",
+                            "output_level": "chart",
+                            "action_payload": {"chart_type": c_type},
+                            "prompt": f"把刚才的结果换用{label.replace('切换为', '')}展示",
+                        }
+                    )
+                    if len(actions) >= 2:
+                        break
+        elif intent.output_level == "text":
+            actions.append(
+                {
+                    "id": "to_chart",
+                    "label": "转为图表展示",
+                    "action_type": "add_chart",
+                    "output_level": "chart",
+                    "action_payload": {},
+                    "prompt": "把刚才的查询结果用合适的图表展示出来",
+                }
+            )
+        actions.append(
+            {
+                "id": "gen_report",
+                "label": "生成完整报告",
+                "action_type": "default",
+                "output_level": "report",
+                "action_payload": {},
+                "prompt": "基于当前分析生成完整报告",
+            }
+        )
+        return actions
+
+    @staticmethod
     def _is_empty_sql_result(result_text: str) -> bool:
         """判断 SQL 工具返回是否为空结果集。"""
         active_meta = get_recorded_active_result()
@@ -260,6 +327,24 @@ class QueryExecutionLoop:
         resume_checkpoint: ExecutionCheckpoint | None = None,
     ) -> AsyncGenerator[str, None]:
         """执行 Loop 2（阶段一：单查询有界状态循环 + 定向诊断恢复 + 断点续跑）。"""
+        with ExitStack() as stack:
+            if get_current_dataset_registry() is None or get_current_chart_collector() is None:
+                stack.enter_context(bind_execution_artifacts())
+            async for ev in self._stream_execute_inner(
+                intent=intent,
+                history=history,
+                on_outcome=on_outcome,
+                resume_checkpoint=resume_checkpoint,
+            ):
+                yield ev
+
+    async def _stream_execute_inner(
+        self,
+        intent: IntentSpec,
+        history: list[dict] | None = None,
+        on_outcome: Callable[[ExecutionOutcome], None] | None = None,
+        resume_checkpoint: ExecutionCheckpoint | None = None,
+    ) -> AsyncGenerator[str, None]:
         if resume_checkpoint is not None:
             messages = repair_checkpoint_messages(resume_checkpoint)
             state = resume_checkpoint.execution_state.model_copy(deep=True)
@@ -307,6 +392,9 @@ class QueryExecutionLoop:
                 yield raw_event
             _emit_outcome(ExecutionOutcome(status=ExecutionStatus.SUCCEEDED, messages=messages))
             return
+
+        collector = get_current_chart_collector()
+        assert collector is not None
 
         for turn in range(start_turn, state.max_iterations):
             cancel_handle = get_current_cancellation_handle()
@@ -431,6 +519,9 @@ class QueryExecutionLoop:
                         messages.append(tool_msg)
                         yield json.dumps({"event": "message_append", "data": tool_msg}, ensure_ascii=False)
 
+                    for chart_payload in collector.drain_new():
+                        yield json.dumps({"event": "chart", "data": chart_payload}, ensure_ascii=False)
+
                     if should_abort_status is not None:
                         if should_abort_status == ExecutionStatus.TIMEOUT:
                             _save_checkpoint(BreakpointType.TIMEOUT)
@@ -453,6 +544,11 @@ class QueryExecutionLoop:
 
                 # 无更多 tool_calls -> 产出最终答复并清理检查点
                 record_checkpoint_clear()
+                all_charts = collector.all()
+                if all_charts or intent.output_level in ("chart", "text"):
+                    next_actions = self._build_next_actions(intent, all_charts)
+                    if next_actions:
+                        yield json.dumps({"event": "next_actions", "data": next_actions}, ensure_ascii=False)
                 messages.append(assistant_message)
                 yield json.dumps({"event": "message_append", "data": assistant_message}, ensure_ascii=False)
                 _emit_outcome(
