@@ -217,7 +217,10 @@ const getThoughtLabel = (type) => {
           <span></span>
         </div>
 
-        <div v-if="csvExports && csvExports.length > 0" class="export-bar">
+        <div
+          v-if="csvExports && csvExports.length > 0 && (parsedMessage.mainHtml || createdAt)"
+          class="export-bar"
+        >
           <div v-for="exp in csvExports" :key="exp.file_id" class="export-item">
             <span class="export-meta">
               完整明细共 {{ exp.row_count }} 条（页面默认展示前 20 条）

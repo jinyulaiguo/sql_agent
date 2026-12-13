@@ -611,9 +611,6 @@ class QueryExecutionLoop:
 
                     for chart_payload in collector.drain_new():
                         yield json.dumps({"event": "chart", "data": chart_payload}, ensure_ascii=False, default=str)
-                    if export_collector is not None:
-                        for exp_payload in export_collector.drain_new():
-                            yield json.dumps({"event": "csv_export", "data": exp_payload}, ensure_ascii=False, default=str)
 
                     if should_abort_status is not None:
                         if should_abort_status == ExecutionStatus.TIMEOUT:
@@ -637,6 +634,9 @@ class QueryExecutionLoop:
 
                 # 无更多 tool_calls -> 产出最终答复并清理检查点
                 record_checkpoint_clear()
+                if export_collector is not None:
+                    for exp_payload in export_collector.drain_new():
+                        yield json.dumps({"event": "csv_export", "data": exp_payload}, ensure_ascii=False, default=str)
                 all_charts = collector.all()
                 if all_charts or intent.output_level in ("chart", "text"):
                     next_actions = self._build_next_actions(intent, all_charts)
