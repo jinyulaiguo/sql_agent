@@ -136,7 +136,7 @@ class TrackedAsyncStream:
         tracker: BudgetTracker | None,
         *,
         temperature: float = 0.0,
-        max_tokens: int = 2048,
+        max_tokens: int | None = None,
         parent_span_id: str | None = None,
         request_started_at: float | None = None,
     ) -> None:
@@ -155,6 +155,11 @@ class TrackedAsyncStream:
         self._finish_reason: str | None = None
         self._ttft_ms: float | None = None
         self._completion_text_chars: int = 0
+
+    @property
+    def finish_reason(self) -> str | None:
+        """返回流结束时的 finish_reason（如 stop / length / tool_calls）。"""
+        return self._finish_reason
 
     def _resolved_usage_counts(self) -> tuple[int, int]:
         p_tok = (
@@ -290,9 +295,10 @@ class LLMAdapter:
         model: str,
         messages: list[dict[str, Any]],
         temperature: float = 0.0,
-        max_tokens: int = 1024,
+        max_tokens: int | None = 1024,
         timeout: float = 30.0,
         response_format: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
         tracker: BudgetTracker | None = None,
     ) -> Any:
         """发起非流式 LLM 请求，自动执行预算检查、窗口裁剪、兼容降级与 Usage 记录。"""
@@ -308,11 +314,14 @@ class LLMAdapter:
             "model": model,
             "messages": prepared_msgs,
             "temperature": temperature,
-            "max_tokens": max_tokens,
             "stream": False,
         }
+        if max_tokens is not None and max_tokens > 0:
+            kwargs["max_tokens"] = max_tokens
         if response_format is not None and caps.supports_response_format:
             kwargs["response_format"] = response_format
+        if reasoning_effort is not None:
+            kwargs["reasoning_effort"] = reasoning_effort
 
         for attempt in range(self.max_retries + 1):
             try:
@@ -383,7 +392,7 @@ class LLMAdapter:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | None = None,
         temperature: float = 0.0,
-        max_tokens: int = 2048,
+        max_tokens: int | None = None,
         timeout: float = 30.0,
         tracker: BudgetTracker | None = None,
     ) -> TrackedAsyncStream:
@@ -400,10 +409,11 @@ class LLMAdapter:
             "model": model,
             "messages": prepared_msgs,
             "temperature": temperature,
-            "max_tokens": max_tokens,
             "timeout": effective_timeout,
             "stream": True,
         }
+        if max_tokens is not None and max_tokens > 0:
+            kwargs["max_tokens"] = max_tokens
         if tools:
             kwargs["tools"] = tools
             if tool_choice is not None:

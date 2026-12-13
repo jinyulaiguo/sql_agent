@@ -28,7 +28,7 @@ class AgentRuntime:
         tool_registry: ToolRegistry,
         max_turns: int = 15,
         temperature: float = 0.0,
-        max_tokens: int = 2048,
+        max_tokens: int | None = None,
         timeout: float = 30.0,
         tool_concurrency_limit: int = 5,
         tool_timeout_seconds: float = 15.0,

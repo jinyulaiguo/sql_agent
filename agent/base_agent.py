@@ -227,10 +227,12 @@ class TextToSQLAgent:
             timeout_seconds=self.settings.intent_timeout_seconds,
         )
         self.intent_loop = IntentResolutionLoop(router=self.intent_router)
+        settings = get_settings()
         self.runtime = AgentRuntime(
             client=self.client,
             model=self.model,
             tool_registry=self.tool_registry,
+            max_tokens=settings.llm_max_tokens if settings.llm_max_tokens > 0 else None,
         )
         self.execution_loop = QueryExecutionLoop(
             runtime=self.runtime,

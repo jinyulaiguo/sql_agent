@@ -486,17 +486,32 @@ class QueryExecutionLoop:
                 response = await self.runtime._create_stream_with_retry(messages, tools_schema)
                 current_content = ""
                 tool_calls_dict: dict[int, dict] = {}
+                last_finish_reason: str | None = None
 
                 async for chunk in response:
                     if cancel_handle is not None:
                         cancel_handle.raise_if_cancelled()
-                    delta = chunk.choices[0].delta
+                    choice0 = chunk.choices[0]
+                    chunk_fr = getattr(choice0, "finish_reason", None)
+                    if chunk_fr:
+                        last_finish_reason = str(chunk_fr)
+                    delta = choice0.delta
                     if delta.content is not None:
                         current_content += delta.content
                         if delta.content:
                             yield json.dumps({"event": "content", "data": delta.content}, ensure_ascii=False)
                     if delta.tool_calls:
                         self.runtime._accumulate_tool_call_chunks(tool_calls_dict, delta.tool_calls)
+
+                effective_finish_reason = getattr(response, "finish_reason", None) or last_finish_reason
+                if not tool_calls_dict and effective_finish_reason == "length":
+                    logger.warning(
+                        f"LOOP2 | trace_id={get_current_trace_id() or '-'} iter={state.iteration} "
+                        "输出因达到模型最大输出上限而被截断 (finish_reason=length)"
+                    )
+                    trunc_notice = "\n\n> ⚠️ **提示**：当前回复内容较长，已达到模型单次最大输出长度限制，部分内容可能未完整显示。"
+                    current_content += trunc_notice
+                    yield json.dumps({"event": "content", "data": trunc_notice}, ensure_ascii=False)
 
                 assistant_message: dict = {"role": "assistant"}
                 if current_content:

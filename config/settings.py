@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     budget_max_wall_time_seconds: float = 60.0
     budget_max_cost_usd: float = 0.2
 
+    # LLM 单次输出 Token 上限（<= 0 表示请求时不传 max_tokens，交给模型/网关决定全量输出上限）
+    llm_max_tokens: int = 0
+
     @property
     def effective_intent_model(self) -> str:
         return self.intent_model or self.model_name
